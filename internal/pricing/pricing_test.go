@@ -99,7 +99,7 @@ func TestEstimateUnknownModelReportsUnknown(t *testing.T) {
 // TestOverridesPriceUnknownModels covers the escape hatch that lets a user
 // price OpenRouter or self-hosted models we ship no rates for.
 func TestOverridesPriceUnknownModels(t *testing.T) {
-	t.Cleanup(func() { overrides = nil })
+	t.Cleanup(func() { ResetOverrides() })
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "pricing.json")

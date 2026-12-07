@@ -1,57 +1,79 @@
-// Package pricing derives session cost from token counters for providers
-// that record usage but not dollars.
+// Package pricing derives session cost and context windows from token
+// counters for providers that record usage but not dollars.
 //
-// Hermes reports `estimated_cost_usd` directly, so it never needs this.
-// Claude Code and Codex record only token counts, so their adapters must
-// price the tokens themselves. A model we have no rates for yields no cost
-// at all rather than a misleading zero — see agent.CostSource.
+// Lookup layers in strict precedence:
+//  1. User overrides (config.toml [pricing.models] + legacy pricing.json)
+//  2. Local disk cache (~/.cache/sloppy-toppy/pricing-cache.json from `pricing update`)
+//  3. Embedded multi-vendor snapshot (Anthropic, OpenAI, Gemini, DeepSeek, xAI, Qwen)
+//
+// Models absent from all layers return ok=false so the UI shows "?" instead of "$0.00".
 package pricing
 
 import (
+	_ "embed"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
-// Rates are per-million-token prices in USD, plus the multipliers that
-// relate cached tokens to the base input rate.
+//go:embed embedded_catalog.json
+var embeddedCatalogJSON []byte
+
+// Source identifies which catalog layer supplied a model's rates.
+const (
+	SourceOverride = "override"
+	SourceCache    = "cache"
+	SourceEmbedded = "embedded"
+)
+
+// Rates are per-million-token prices in USD, cache multipliers, and optional context window.
 type Rates struct {
 	InputPerMTok  float64 `json:"input_per_mtok"`
 	OutputPerMTok float64 `json:"output_per_mtok"`
 
-	// CacheReadMult and CacheWriteMult scale the input rate. Cache reads are
-	// roughly a tenth of base input; a cache write carries a premium for the
-	// privilege of storing the prefix.
-	CacheReadMult  float64 `json:"cache_read_mult"`
-	CacheWriteMult float64 `json:"cache_write_mult"`
+	CacheReadMult    float64 `json:"cache_read_mult"`
+	CacheWriteMult   float64 `json:"cache_write_mult"`
+	CacheWrite1hMult float64 `json:"cache_write_1h_mult,omitempty"`
 
-	// ReasoningPerMTok prices reasoning tokens. Providers that bill
-	// reasoning at the output rate leave this zero and inherit OutputPerMTok.
 	ReasoningPerMTok float64 `json:"reasoning_per_mtok,omitempty"`
+	ContextWindow    int64   `json:"context_window,omitempty"`
 }
 
-// Standard cache multipliers: reads cost ~0.1x base input, and a 5-minute
-// cache write costs 1.25x (a 1-hour write costs 2x, but adapters cannot
-// currently distinguish the two from recorded usage, so we price the common
-// 5-minute case and mark the whole figure as an estimate).
+// OverrideRates uses pointer floats so an explicit 0 (free/local model or
+// no-surcharge OpenAI cache write) is preserved instead of overwritten by defaults.
+type OverrideRates struct {
+	InputPerMTok     *float64 `json:"input_per_mtok,omitempty" toml:"input_per_mtok"`
+	OutputPerMTok    *float64 `json:"output_per_mtok,omitempty" toml:"output_per_mtok"`
+	CacheReadMult    *float64 `json:"cache_read_mult,omitempty" toml:"cache_read_mult"`
+	CacheWriteMult   *float64 `json:"cache_write_mult,omitempty" toml:"cache_write_mult"`
+	CacheWrite5mMult *float64 `json:"cache_write_5m_mult,omitempty" toml:"cache_write_5m_mult"`
+	CacheWrite1hMult *float64 `json:"cache_write_1h_mult,omitempty" toml:"cache_write_1h_mult"`
+	ReasoningPerMTok *float64 `json:"reasoning_per_mtok,omitempty" toml:"reasoning_per_mtok"`
+	ContextWindow    int64    `json:"context_window,omitempty" toml:"context_window"`
+}
+
 const (
-	cacheReadMult  = 0.10
-	cacheWriteMult = 1.25
+	cacheReadMult    = 0.10
+	cacheWriteMult   = 1.25
+	cacheWrite1hMult = 2.00
 )
 
 func std(in, out float64) Rates {
 	return Rates{
-		InputPerMTok:   in,
-		OutputPerMTok:  out,
-		CacheReadMult:  cacheReadMult,
-		CacheWriteMult: cacheWriteMult,
+		InputPerMTok:     in,
+		OutputPerMTok:    out,
+		CacheReadMult:    cacheReadMult,
+		CacheWriteMult:   cacheWriteMult,
+		CacheWrite1hMult: cacheWrite1hMult,
 	}
 }
 
-// introOffer is a promotional rate that reverts on a known date.
 type introOffer struct {
 	rates Rates
 	until time.Time
@@ -61,71 +83,155 @@ func date(y int, m time.Month, d int) time.Time {
 	return time.Date(y, m, d, 23, 59, 59, 0, time.UTC)
 }
 
-// table holds first-party Anthropic rates. Every entry is keyed by the exact
-// model ID; normalize() maps provider-prefixed and suffixed variants onto
-// these keys.
-//
-// Models absent from this table are not guessed at — Lookup reports them as
-// unknown so the UI can say so plainly. Users add their own rates (OpenRouter
-// models, self-hosted endpoints, anything not listed) via the override file.
-var table = map[string]Rates{
-	"claude-fable-5":    std(10, 50),
-	"claude-mythos-5":   std(10, 50),
-	"claude-opus-5":     std(5, 25),
-	"claude-opus-4-8":   std(5, 25),
-	"claude-opus-4-7":   std(5, 25),
-	"claude-opus-4-6":   std(5, 25),
-	"claude-sonnet-5":   std(3, 15),
-	"claude-sonnet-4-6": std(3, 15),
-	"claude-haiku-4-5":  std(1, 5),
-}
-
-// intro holds promotional pricing that supersedes the table until it lapses.
 var intro = map[string]introOffer{
 	"claude-sonnet-5": {rates: std(2, 10), until: date(2026, time.August, 31)},
 }
 
-// fastMode prices models running under fast mode, which bills at a premium.
 var fastMode = map[string]Rates{
 	"claude-opus-5":   std(10, 50),
 	"claude-opus-4-8": std(10, 50),
 }
 
-// windows holds each model's context window in tokens. Providers that
-// self-report a window (Codex) never consult this; Claude Code does not
-// report one, so its adapter looks the model up here.
-var windows = map[string]int64{
-	"claude-fable-5":    1_000_000,
-	"claude-mythos-5":   1_000_000,
-	"claude-opus-5":     1_000_000,
-	"claude-opus-4-8":   1_000_000,
-	"claude-opus-4-7":   1_000_000,
-	"claude-opus-4-6":   1_000_000,
-	"claude-sonnet-5":   1_000_000,
-	"claude-sonnet-4-6": 1_000_000,
-	"claude-haiku-4-5":  200_000,
+// Entry represents one model row for `sloppy-toppy pricing list`.
+type Entry struct {
+	Model  string
+	Rates  Rates
+	Source string
 }
 
-// ContextWindow returns a model's context window and whether it is known.
-func ContextWindow(model string) (int64, bool) {
-	n, ok := windows[normalize(model)]
-	return n, ok
+// CatalogStats summarizes the loaded pricing layers for `sloppy-toppy doctor`.
+type CatalogStats struct {
+	EmbeddedCount  int
+	CacheCount     int
+	CacheSource    string
+	CacheUpdatedAt time.Time
+	OverrideCount  int
 }
 
-// overrides holds user-supplied rates loaded from disk, which win over the
-// built-in table so a user can price models we do not ship rates for.
-var overrides map[string]Rates
+// Catalog holds layered model pricing and context-window metadata safely across goroutines.
+type Catalog struct {
+	mu             sync.RWMutex
+	embedded       map[string]Rates
+	cache          map[string]Rates
+	cacheSource    string
+	cacheUpdatedAt time.Time
+	overrides      map[string]Rates
+}
 
-// LoadOverrides reads user-supplied rates from path. A missing file is not an
-// error — it just means no overrides. Pass an empty path for the default
-// location (~/.config/sloppy-toppy/pricing.json).
-func LoadOverrides(path string) error {
+// NewCatalog builds a Catalog seeded with the embedded multi-vendor snapshot.
+func NewCatalog() *Catalog {
+	emb := map[string]Rates{}
+	if err := json.Unmarshal(embeddedCatalogJSON, &emb); err != nil {
+		panic("sloppy-toppy: invalid embedded_catalog.json: " + err.Error())
+	}
+	normalized := make(map[string]Rates, len(emb))
+	for k, r := range emb {
+		if r.CacheWrite1hMult == 0 && r.CacheWriteMult == cacheWriteMult {
+			r.CacheWrite1hMult = cacheWrite1hMult
+		}
+		normalized[Normalize(k)] = r
+	}
+	return &Catalog{
+		embedded:  normalized,
+		cache:     map[string]Rates{},
+		overrides: map[string]Rates{},
+	}
+}
+
+var defaultCatalog = NewCatalog()
+
+// Default returns the process-wide default Catalog.
+func Default() *Catalog { return defaultCatalog }
+
+// ResetOverrides clears user overrides on the default catalog (primarily for tests).
+func ResetOverrides() {
+	defaultCatalog.mu.Lock()
+	defer defaultCatalog.mu.Unlock()
+	defaultCatalog.overrides = map[string]Rates{}
+}
+
+// Stats returns counts and cache freshness for diagnostics.
+func (c *Catalog) Stats() CatalogStats {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return CatalogStats{
+		EmbeddedCount:  len(c.embedded),
+		CacheCount:     len(c.cache),
+		CacheSource:    c.cacheSource,
+		CacheUpdatedAt: c.cacheUpdatedAt,
+		OverrideCount:  len(c.overrides),
+	}
+}
+
+// ApplyOverrides merges user-defined OverrideRates into the catalog.
+func (c *Catalog) ApplyOverrides(in map[string]OverrideRates) {
+	if len(in) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for name, ov := range in {
+		key := Normalize(name)
+		// Seed from existing override/cache/embedded so partial overrides
+		// (e.g. only overriding context_window) keep known rates.
+		base := Rates{}
+		if r, ok := c.embedded[key]; ok {
+			base = r
+		}
+		if r, ok := c.cache[key]; ok {
+			base = r
+		}
+		if r, ok := c.overrides[key]; ok {
+			base = r
+		}
+		r := resolveOverride(base, ov)
+		c.overrides[key] = r
+	}
+}
+
+func resolveOverride(base Rates, ov OverrideRates) Rates {
+	r := base
+	if ov.InputPerMTok != nil {
+		r.InputPerMTok = *ov.InputPerMTok
+	}
+	if ov.OutputPerMTok != nil {
+		r.OutputPerMTok = *ov.OutputPerMTok
+	}
+	if ov.CacheReadMult != nil {
+		r.CacheReadMult = *ov.CacheReadMult
+	} else if r.CacheReadMult == 0 && base == (Rates{}) {
+		r.CacheReadMult = cacheReadMult
+	}
+	switch {
+	case ov.CacheWrite5mMult != nil:
+		r.CacheWriteMult = *ov.CacheWrite5mMult
+	case ov.CacheWriteMult != nil:
+		r.CacheWriteMult = *ov.CacheWriteMult
+	case r.CacheWriteMult == 0 && base == (Rates{}):
+		r.CacheWriteMult = cacheWriteMult
+	}
+	if ov.CacheWrite1hMult != nil {
+		r.CacheWrite1hMult = *ov.CacheWrite1hMult
+	} else if r.CacheWrite1hMult == 0 && r.CacheWriteMult == cacheWriteMult {
+		r.CacheWrite1hMult = cacheWrite1hMult
+	}
+	if ov.ReasoningPerMTok != nil {
+		r.ReasoningPerMTok = *ov.ReasoningPerMTok
+	}
+	if ov.ContextWindow > 0 {
+		r.ContextWindow = ov.ContextWindow
+	}
+	return r
+}
+
+// LoadOverridesFile reads a legacy pricing.json file into the catalog.
+// A missing file is not an error.
+func (c *Catalog) LoadOverridesFile(path string) error {
 	if path == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
+		path = defaultLegacyPricingPath()
+		if path == "" {
 			return nil
 		}
-		path = filepath.Join(home, ".config", "sloppy-toppy", "pricing.json")
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -134,89 +240,244 @@ func LoadOverrides(path string) error {
 		}
 		return err
 	}
-	var parsed map[string]Rates
+	var parsed map[string]OverrideRates
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return err
 	}
-	// Fill in cache multipliers the user omitted, so a minimal override file
-	// listing only input/output prices still prices cached tokens sanely, and
-	// normalize the keys so matching does not silently depend on the casing
-	// the user happened to type.
-	loaded := make(map[string]Rates, len(parsed))
-	for name, r := range parsed {
-		if r.CacheReadMult == 0 {
-			r.CacheReadMult = cacheReadMult
-		}
-		if r.CacheWriteMult == 0 {
-			r.CacheWriteMult = cacheWriteMult
-		}
-		loaded[normalize(name)] = r
-	}
-	overrides = loaded
+	c.ApplyOverrides(parsed)
 	return nil
 }
 
-// dateSuffix matches a trailing snapshot date such as "-20251001".
-//
-// Anchored on exactly eight digits at the end so it cannot eat the version
-// segments of an id like claude-haiku-4-5.
-var dateSuffix = regexp.MustCompile(`-\d{8}$`)
+// LoadCache reads a synced pricing cache file (from `pricing update`).
+// A missing file is not an error.
+func (c *Catalog) LoadCache(path string) error {
+	if path == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var cf CacheFile
+	if err := json.Unmarshal(data, &cf); err != nil {
+		return err
+	}
+	loaded := make(map[string]Rates, len(cf.Models))
+	for name, r := range cf.Models {
+		if r.CacheWrite1hMult == 0 && r.CacheWriteMult == cacheWriteMult {
+			r.CacheWrite1hMult = cacheWrite1hMult
+		}
+		loaded[Normalize(name)] = r
+	}
+	c.mu.Lock()
+	c.cache = loaded
+	c.cacheSource = cf.Source
+	c.cacheUpdatedAt = cf.UpdatedAt
+	c.mu.Unlock()
+	return nil
+}
 
-// normalize maps a provider-decorated model string onto a table key.
-//
-// It strips the vendor prefix Bedrock and OpenRouter-style IDs carry
-// ("anthropic.claude-opus-5", "anthropic/claude-opus-5"), the context-window
-// suffix Claude Code appends ("claude-opus-5[1m]"), and a trailing date
-// snapshot ("claude-haiku-4-5-20251001" — which appears in live transcripts
-// and previously missed the table entirely, leaving the session unpriced).
-//
-// It deliberately does NOT strip "-fast", which selects real premium pricing
-// and is handled separately.
-func normalize(model string) string {
+func defaultLegacyPricingPath() string {
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+		return filepath.Join(xdg, "sloppy-toppy", "pricing.json")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".config", "sloppy-toppy", "pricing.json")
+}
+
+// LoadOverrides loads legacy pricing.json into the default catalog.
+func LoadOverrides(path string) error {
+	return defaultCatalog.LoadOverridesFile(path)
+}
+
+// LoadCache loads a synced pricing cache into the default catalog.
+func LoadCache(path string) error {
+	return defaultCatalog.LoadCache(path)
+}
+
+// ContextWindow returns a model's context window from the default catalog.
+func ContextWindow(model string) (int64, bool) {
+	return defaultCatalog.ContextWindow(model)
+}
+
+// Lookup returns rates for model from the default catalog.
+func Lookup(model string, now time.Time) (Rates, bool) {
+	return defaultCatalog.Lookup(model, now)
+}
+
+// Estimate prices usage for model using the default catalog.
+func Estimate(model string, u Usage, now time.Time) (float64, bool) {
+	return defaultCatalog.Estimate(model, u, now)
+}
+
+var (
+	dateSuffix     = regexp.MustCompile(`-(\d{8}|\d{4}-\d{2}-\d{2})$`)
+	vertexDate     = regexp.MustCompile(`@\d{8}$`)
+	bedrockVersion = regexp.MustCompile(`-v\d+(?::\d+)?$`)
+	colonVersion   = regexp.MustCompile(`:\d+$`)
+	windowHintRe   = regexp.MustCompile(`\[(\d+)([km])\]`)
+	geoPrefixRe    = regexp.MustCompile(`^(us|eu|apac|global)\.(anthropic|openai|google|meta|deepseek)\.`)
+)
+
+// extractWindowHint reads context hints such as "[1m]" or "[200k]" before
+// Normalize strips bracketed suffixes.
+func extractWindowHint(model string) (int64, bool) {
+	m := windowHintRe.FindStringSubmatch(strings.ToLower(model))
+	if len(m) != 3 {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	switch m[2] {
+	case "m":
+		return n * 1_000_000, true
+	case "k":
+		return n * 1_000, true
+	default:
+		return 0, false
+	}
+}
+
+// Normalize maps a provider-decorated model ID onto a canonical lookup key.
+func Normalize(model string) string {
 	m := strings.ToLower(strings.TrimSpace(model))
-	if i := strings.LastIndexAny(m, "/"); i >= 0 {
+	if i := strings.LastIndex(m, "/"); i >= 0 {
 		m = m[i+1:]
 	}
-	m = strings.TrimPrefix(m, "anthropic.")
+	m = geoPrefixRe.ReplaceAllString(m, "")
+	for _, pfx := range []string{"anthropic.", "openai.", "google.", "deepseek.", "xai."} {
+		m = strings.TrimPrefix(m, pfx)
+	}
 	if i := strings.Index(m, "["); i >= 0 {
 		m = m[:i]
 	}
-	return dateSuffix.ReplaceAllString(m, "")
+	m = colonVersion.ReplaceAllString(m, "")
+	m = bedrockVersion.ReplaceAllString(m, "")
+	m = vertexDate.ReplaceAllString(m, "")
+	m = dateSuffix.ReplaceAllString(m, "")
+	return m
 }
 
-// Lookup returns the rates for a model and whether any were found.
-func Lookup(model string, now time.Time) (Rates, bool) {
-	m := normalize(model)
+// ContextWindow returns a model's context window from overrides, bracketed
+// model suffix hints (e.g. [1m]), cache, or embedded table.
+func (c *Catalog) ContextWindow(model string) (int64, bool) {
+	if strings.TrimSpace(model) == "" {
+		return 0, false
+	}
+	m := Normalize(model)
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 
-	// User overrides win outright, including over promotional pricing. Keys
-	// were normalized at load, so this single lookup is case-insensitive.
-	if r, ok := overrides[m]; ok {
-		return r, true
+	if r, ok := c.overrides[m]; ok && r.ContextWindow > 0 {
+		return r.ContextWindow, true
+	}
+	if hint, ok := extractWindowHint(model); ok {
+		return hint, true
+	}
+	if r, ok := c.cache[m]; ok && r.ContextWindow > 0 {
+		return r.ContextWindow, true
+	}
+	if r, ok := c.embedded[m]; ok && r.ContextWindow > 0 {
+		return r.ContextWindow, true
+	}
+	if fast := strings.TrimSuffix(m, "-fast"); fast != m {
+		if r, ok := c.embedded[fast]; ok && r.ContextWindow > 0 {
+			return r.ContextWindow, true
+		}
+	}
+	return 0, false
+}
+
+// Lookup returns rates for model and whether any were found.
+func (c *Catalog) Lookup(model string, now time.Time) (Rates, bool) {
+	r, _, ok := c.LookupWithSource(model, now)
+	return r, ok
+}
+
+// LookupWithSource returns rates, provenance ("override"|"cache"|"embedded"), and found.
+func (c *Catalog) LookupWithSource(model string, now time.Time) (Rates, string, bool) {
+	if strings.TrimSpace(model) == "" {
+		return Rates{}, "", false
+	}
+	m := Normalize(model)
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	// 1. User overrides win outright.
+	if r, ok := c.overrides[m]; ok {
+		return r, SourceOverride, true
 	}
 
+	// Fast mode premium tier.
 	if fast := strings.TrimSuffix(m, "-fast"); fast != m {
 		if r, ok := fastMode[fast]; ok {
-			return r, true
+			return r, SourceEmbedded, true
 		}
 		m = fast
 	}
 
+	// 2. Synced local cache.
+	if r, ok := c.cache[m]; ok {
+		return r, SourceCache, true
+	}
+
+	// 3. Embedded promotional / standard table.
 	if offer, ok := intro[m]; ok && now.Before(offer.until) {
-		return offer.rates, true
+		r := offer.rates
+		if emb, ok := c.embedded[m]; ok {
+			r.ContextWindow = emb.ContextWindow
+		}
+		return r, SourceEmbedded, true
 	}
-	if r, ok := table[m]; ok {
-		return r, true
+	if r, ok := c.embedded[m]; ok {
+		return r, SourceEmbedded, true
 	}
-	return Rates{}, false
+	return Rates{}, "", false
+}
+
+// List returns all merged models matching filter (case-insensitive substring), sorted by model name.
+func (c *Catalog) List(filter string) []Entry {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	merged := make(map[string]Entry, len(c.embedded)+len(c.cache)+len(c.overrides))
+	for k, r := range c.embedded {
+		merged[k] = Entry{Model: k, Rates: r, Source: SourceEmbedded}
+	}
+	for k, r := range c.cache {
+		merged[k] = Entry{Model: k, Rates: r, Source: SourceCache}
+	}
+	for k, r := range c.overrides {
+		merged[k] = Entry{Model: k, Rates: r, Source: SourceOverride}
+	}
+
+	flt := strings.ToLower(strings.TrimSpace(filter))
+	out := make([]Entry, 0, len(merged))
+	for _, e := range merged {
+		if flt == "" || strings.Contains(e.Model, flt) {
+			out = append(out, e)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Model < out[j].Model })
+	return out
 }
 
 // Usage is the token breakdown a cost is computed from.
 type Usage struct {
-	Input      int64
-	Output     int64
-	CacheRead  int64
-	CacheWrite int64
-	Reasoning  int64
+	Input        int64
+	Output       int64
+	CacheRead    int64
+	CacheWrite   int64
+	CacheWrite1h int64 // subset of CacheWrite billed at CacheWrite1hMult
+	Reasoning    int64
 }
 
 // Cost prices a usage breakdown in USD.
@@ -226,18 +487,36 @@ func Cost(u Usage, r Rates) float64 {
 	if reasoningRate == 0 {
 		reasoningRate = r.OutputPerMTok
 	}
+
+	cw1h := u.CacheWrite1h
+	if cw1h < 0 {
+		cw1h = 0
+	}
+	if cw1h > u.CacheWrite {
+		cw1h = u.CacheWrite
+	}
+	cw5m := u.CacheWrite - cw1h
+
+	mult1h := r.CacheWrite1hMult
+	if mult1h == 0 {
+		if r.CacheWriteMult == cacheWriteMult {
+			mult1h = cacheWrite1hMult
+		} else {
+			mult1h = r.CacheWriteMult
+		}
+	}
+
 	return (float64(u.Input)*r.InputPerMTok +
 		float64(u.Output)*r.OutputPerMTok +
 		float64(u.Reasoning)*reasoningRate +
 		float64(u.CacheRead)*r.InputPerMTok*r.CacheReadMult +
-		float64(u.CacheWrite)*r.InputPerMTok*r.CacheWriteMult) / perMTok
+		float64(cw5m)*r.InputPerMTok*r.CacheWriteMult +
+		float64(cw1h)*r.InputPerMTok*mult1h) / perMTok
 }
 
-// Estimate prices a usage breakdown for a named model, reporting whether the
-// model's rates were known. A false return means the caller must present the
-// cost as unavailable rather than as zero.
-func Estimate(model string, u Usage, now time.Time) (float64, bool) {
-	r, ok := Lookup(model, now)
+// Estimate prices a usage breakdown for a named model using this catalog.
+func (c *Catalog) Estimate(model string, u Usage, now time.Time) (float64, bool) {
+	r, ok := c.Lookup(model, now)
 	if !ok {
 		return 0, false
 	}
