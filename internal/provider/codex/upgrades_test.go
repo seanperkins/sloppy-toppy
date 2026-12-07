@@ -2,6 +2,8 @@ package codex
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -79,5 +81,50 @@ func TestCodexMultiModelPricedPerModel(t *testing.T) {
 	// 1M output on gpt-5.3-codex ($14) + 1M output on gpt-5-mini ($2) = $16.
 	if diff := a.CostUSD - 16.0; diff > 0.01 || diff < -0.01 {
 		t.Fatalf("multi-model CostUSD = %v, want 16.0 ($14 + $2)", a.CostUSD)
+	}
+}
+
+func TestCodexIncludesResumedOldDateDirRollout(t *testing.T) {
+	now := time.Date(2026, time.December, 6, 12, 0, 0, 0, time.UTC)
+	base := t.TempDir()
+	// Created months ago in 2026/08/01, but resumed & modified today.
+	oldDir := filepath.Join(base, "sessions", "2026", "08", "01")
+	if err := os.MkdirAll(oldDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(oldDir, "rollout-2026-08-01T10-00-00-resumed.jsonl")
+	body := sessionMetaLine + "\n" + turnContextLine + "\n" + tokenCountLine + "\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(path, now, now)
+
+	agents, err := New(base).Poll(context.Background(), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(agents) != 1 {
+		t.Fatalf("resumed rollout in old YYYY/MM/DD dir was dropped: got %d agents, want 1", len(agents))
+	}
+}
+
+func TestCodexExpiredQuotaDroppedAndPreModelTokensStayUnknown(t *testing.T) {
+	now := time.Date(2026, time.August, 4, 10, 10, 0, 0, time.UTC)
+	// token_count before any turn_context, plus expired primary rate_limit.
+	tcPre := `{"timestamp":"2026-08-04T10:00:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":0,"output_tokens":500000,"total_tokens":500000}},"rate_limits":{"primary":{"used_percent":96.0,"resets_at":1700000000}}}}`
+	turn := `{"timestamp":"2026-08-04T10:01:00.000Z","type":"turn_context","payload":{"model":"gpt-5.3-codex"}}`
+	tcPost := `{"timestamp":"2026-08-04T10:02:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":0,"output_tokens":1000000,"total_tokens":1000000}}}}`
+
+	base := writeRollout(t, []string{sessionMetaLine, tcPre, turn, tcPost}, now)
+	p := New(base)
+	agents, err := p.Poll(context.Background(), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if agents[0].CostSource.Known() {
+		t.Fatalf("session with unattributed pre-model tokens reported known cost %v", agents[0].CostUSD)
+	}
+	if q := p.Quota(context.Background(), now); q != nil {
+		t.Fatalf("expired codex quota returned %+v, want nil", q)
 	}
 }

@@ -164,6 +164,9 @@ func (c *Catalog) Stats() CatalogStats {
 }
 
 // ApplyOverrides merges user-defined OverrideRates into the catalog.
+// Vendor-qualified overrides (e.g. "ollama/qwen3-coder") are stored under
+// their qualified key so a local zero-cost override never clobbers a hosted
+// model of the same bare name ("qwen3-coder").
 func (c *Catalog) ApplyOverrides(in map[string]OverrideRates) {
 	if len(in) == 0 {
 		return
@@ -171,15 +174,18 @@ func (c *Catalog) ApplyOverrides(in map[string]OverrideRates) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for name, ov := range in {
-		key := Normalize(name)
-		// Seed from existing override/cache/embedded so partial overrides
-		// (e.g. only overriding context_window) keep known rates.
+		key := normalizeKey(name)
+		bare := Normalize(name)
+		// Seed from existing override/cache/embedded only when the keys share
+		// the same namespace (never seed an ollama/ model from hosted rates).
 		base := Rates{}
-		if r, ok := c.embedded[key]; ok {
-			base = r
-		}
-		if r, ok := c.cache[key]; ok {
-			base = r
+		if key == bare {
+			if r, ok := c.embedded[bare]; ok {
+				base = r
+			}
+			if r, ok := c.cache[bare]; ok {
+				base = r
+			}
 		}
 		if r, ok := c.overrides[key]; ok {
 			base = r
@@ -270,7 +276,7 @@ func (c *Catalog) LoadCache(path string) error {
 		if r.CacheWrite1hMult == 0 && r.CacheWriteMult == cacheWriteMult {
 			r.CacheWrite1hMult = cacheWrite1hMult
 		}
-		loaded[Normalize(name)] = r
+		loaded[normalizeKey(name)] = r
 	}
 	c.mu.Lock()
 	c.cache = loaded
@@ -346,24 +352,52 @@ func extractWindowHint(model string) (int64, bool) {
 	}
 }
 
-// Normalize maps a provider-decorated model ID onto a canonical lookup key.
+// Normalize maps a provider-decorated model ID onto a canonical bare lookup key.
+// Bedrock `-vN(:N)` version suffixes are only stripped when a Bedrock vendor
+// prefix (e.g. `anthropic.` or `us.anthropic.`) was present, so real model
+// version names like `deepseek-v3` are never collapsed into `deepseek`.
 func Normalize(model string) string {
 	m := strings.ToLower(strings.TrimSpace(model))
 	if i := strings.LastIndex(m, "/"); i >= 0 {
 		m = m[i+1:]
 	}
+	bedrock := geoPrefixRe.MatchString(m)
 	m = geoPrefixRe.ReplaceAllString(m, "")
 	for _, pfx := range []string{"anthropic.", "openai.", "google.", "deepseek.", "xai."} {
-		m = strings.TrimPrefix(m, pfx)
+		if strings.HasPrefix(m, pfx) {
+			bedrock = true
+			m = strings.TrimPrefix(m, pfx)
+		}
 	}
 	if i := strings.Index(m, "["); i >= 0 {
 		m = m[:i]
 	}
 	m = colonVersion.ReplaceAllString(m, "")
-	m = bedrockVersion.ReplaceAllString(m, "")
+	if bedrock {
+		m = bedrockVersion.ReplaceAllString(m, "")
+	}
 	m = vertexDate.ReplaceAllString(m, "")
 	m = dateSuffix.ReplaceAllString(m, "")
 	return m
+}
+
+// normalizeKey preserves explicit non-standard vendor prefixes (such as
+// "ollama/qwen3-coder" or "vllm/llama") so local/custom model overrides do not
+// collide with hosted models sharing the same bare name. Standard hosted vendor
+// prefixes ("anthropic/", "openai/", "google/", "deepseek/", "xai/") normalize
+// to their canonical bare model key.
+func normalizeKey(model string) string {
+	raw := strings.ToLower(strings.TrimSpace(model))
+	if i := strings.Index(raw, "/"); i > 0 {
+		vendor := raw[:i]
+		switch vendor {
+		case "anthropic", "openai", "google", "deepseek", "xai", "x-ai", "moonshotai", "qwen":
+			return Normalize(raw)
+		default:
+			return vendor + "/" + Normalize(raw[i+1:])
+		}
+	}
+	return Normalize(raw)
 }
 
 // ContextWindow returns a model's context window from overrides, bracketed
@@ -372,12 +406,24 @@ func (c *Catalog) ContextWindow(model string) (int64, bool) {
 	if strings.TrimSpace(model) == "" {
 		return 0, false
 	}
+	qk := normalizeKey(model)
 	m := Normalize(model)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	if r, ok := c.overrides[m]; ok && r.ContextWindow > 0 {
+	if r, ok := c.overrides[qk]; ok && r.ContextWindow > 0 {
 		return r.ContextWindow, true
+	}
+	if qk != m {
+		// Explicit custom vendor (e.g. ollama/...): do not silently inherit hosted context window
+		// unless specified via bracket hint.
+		if hint, ok := extractWindowHint(model); ok {
+			return hint, true
+		}
+		if r, ok := c.cache[qk]; ok && r.ContextWindow > 0 {
+			return r.ContextWindow, true
+		}
+		return 0, false
 	}
 	if hint, ok := extractWindowHint(model); ok {
 		return hint, true
@@ -407,13 +453,22 @@ func (c *Catalog) LookupWithSource(model string, now time.Time) (Rates, string, 
 	if strings.TrimSpace(model) == "" {
 		return Rates{}, "", false
 	}
+	qk := normalizeKey(model)
 	m := Normalize(model)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	// 1. User overrides win outright.
-	if r, ok := c.overrides[m]; ok {
+	// 1. User overrides win outright (exact qualified key first).
+	if r, ok := c.overrides[qk]; ok {
 		return r, SourceOverride, true
+	}
+	// If the caller explicitly named a custom/local vendor (e.g. "ollama/qwen3-coder"),
+	// check qualified cache only — never silently fall back to hosted rates.
+	if qk != m {
+		if r, ok := c.cache[qk]; ok {
+			return r, SourceCache, true
+		}
+		return Rates{}, "", false
 	}
 
 	// Fast mode premium tier.

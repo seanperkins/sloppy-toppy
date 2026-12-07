@@ -372,10 +372,10 @@ func (p *Provider) readInstall(ctx context.Context, inst Install, now time.Time)
 		a.CtxUsed = a.InputTokens + a.OutputTokens + a.ReasoningTokens
 		a.CtxAccurate = false
 
-		// Prefer settled actual_cost_usd even when 0.0; only fall back to
-		// estimated_cost_usd when actual_cost_usd is NULL.
+		// Prefer settled actual_cost_usd (> 0) over estimated_cost_usd so an
+		// unsettled row defaulting to 0.0 never masks the live estimate.
 		switch {
-		case actualCost.Valid:
+		case actualCost.Valid && actualCost.Float64 > 0:
 			a.CostUSD, a.CostSource = actualCost.Float64, agent.CostReported
 		case estCost.Valid:
 			a.CostUSD, a.CostSource = estCost.Float64, agent.CostReported

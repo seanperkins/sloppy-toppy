@@ -297,53 +297,64 @@ func (p *Provider) readDB(ctx context.Context, dbPath string, cutoffMs int64, as
 	msgRows, err := db.QueryContext(ctx,
 		fmt.Sprintf(`SELECT session_id, data FROM message WHERE session_id IN (%s) ORDER BY time_created ASC`, inClause),
 		args...)
-	if err == nil {
-		defer msgRows.Close()
-		for msgRows.Next() {
-			var sid, raw sql.NullString
-			if err := msgRows.Scan(&sid, &raw); err != nil {
-				break
+	if err != nil {
+		return nil, fmt.Errorf("querying opencode messages: %w", err)
+	}
+	defer msgRows.Close()
+	for msgRows.Next() {
+		var sid, raw sql.NullString
+		if err := msgRows.Scan(&sid, &raw); err != nil {
+			for _, s := range sessions {
+				s.Incomplete = true
 			}
-			a, ok := byID[sid.String]
-			if !ok || raw.String == "" {
-				continue
+			return sessions, fmt.Errorf("scanning opencode message: %w", err)
+		}
+		a, ok := byID[sid.String]
+		if !ok || raw.String == "" {
+			continue
+		}
+		var md messageData
+		if json.Unmarshal([]byte(raw.String), &md) != nil {
+			a.Incomplete = true
+			continue
+		}
+		model := md.ModelID
+		if model == "" && md.Model != nil {
+			model = md.Model.ModelID
+		}
+		if model != "" {
+			a.Model = model
+		}
+		if md.Role == "assistant" {
+			a.APICallCount++
+		}
+		if md.Cost > 0 {
+			a.CostUSD += md.Cost
+			reportedCost[sid.String] = true
+		}
+		if md.Tokens != nil {
+			var cRead, cWrite int64
+			if md.Tokens.Cache != nil {
+				cRead = md.Tokens.Cache.Read
+				cWrite = md.Tokens.Cache.Write
 			}
-			var md messageData
-			if json.Unmarshal([]byte(raw.String), &md) != nil {
-				continue
-			}
-			model := md.ModelID
-			if model == "" && md.Model != nil {
-				model = md.Model.ModelID
-			}
-			if model != "" {
-				a.Model = model
-			}
-			if md.Role == "assistant" {
-				a.APICallCount++
-			}
-			if md.Cost > 0 {
-				a.CostUSD += md.Cost
-				reportedCost[sid.String] = true
-			}
-			if md.Tokens != nil {
-				var cRead, cWrite int64
-				if md.Tokens.Cache != nil {
-					cRead = md.Tokens.Cache.Read
-					cWrite = md.Tokens.Cache.Write
-				}
-				a.InputTokens += md.Tokens.Input
-				a.OutputTokens += md.Tokens.Output
-				a.ReasoningTokens += md.Tokens.Reasoning
-				a.CacheReadTokens += cRead
-				a.CacheWriteTokens += cWrite
-				a.CtxUsed = md.Tokens.Input + cRead + cWrite + md.Tokens.Output
-				a.CtxAccurate = true
-			}
+			a.InputTokens += md.Tokens.Input
+			a.OutputTokens += md.Tokens.Output
+			a.ReasoningTokens += md.Tokens.Reasoning
+			a.CacheReadTokens += cRead
+			a.CacheWriteTokens += cWrite
+			a.CtxUsed = md.Tokens.Input + cRead + cWrite + md.Tokens.Output
+			a.CtxAccurate = true
 		}
 	}
+	if err := msgRows.Err(); err != nil {
+		for _, s := range sessions {
+			s.Incomplete = true
+		}
+		return sessions, fmt.Errorf("reading opencode messages: %w", err)
+	}
 
-	// Read tool parts if the part table exists.
+	// Read tool parts if the part table exists; mark incomplete on scan/iteration errors.
 	partRows, err := db.QueryContext(ctx,
 		fmt.Sprintf(`SELECT session_id, data FROM part WHERE session_id IN (%s) ORDER BY time_created ASC`, inClause),
 		args...)
@@ -352,6 +363,9 @@ func (p *Provider) readDB(ctx context.Context, dbPath string, cutoffMs int64, as
 		for partRows.Next() {
 			var sid, raw sql.NullString
 			if err := partRows.Scan(&sid, &raw); err != nil {
+				for _, s := range sessions {
+					s.Incomplete = true
+				}
 				break
 			}
 			a, ok := byID[sid.String]
@@ -365,6 +379,11 @@ func (p *Provider) readDB(ctx context.Context, dbPath string, cutoffMs int64, as
 			if pd.Type == "tool" && pd.Tool != "" {
 				a.LastTool = pd.Tool
 				a.ToolCallCount++
+			}
+		}
+		if err := partRows.Err(); err != nil {
+			for _, s := range sessions {
+				s.Incomplete = true
 			}
 		}
 	}

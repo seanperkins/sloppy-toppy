@@ -76,11 +76,11 @@ func (c CostSource) Known() bool { return c != CostUnknown }
 
 // QuotaWindow describes one rolling subscription rate-limit window (e.g. 5h or 7d).
 type QuotaWindow struct {
-	Label       string    `json:"label,omitempty"`
-	UsedPercent float64   `json:"used_percent"`
-	ResetsAt    time.Time `json:"resets_at,omitempty"`
-	WindowSecs  int64     `json:"window_secs,omitempty"`
-	Source      string    `json:"source,omitempty"` // "official" | "estimated"
+	Label       string     `json:"label,omitempty"`
+	UsedPercent float64    `json:"used_percent"`
+	ResetsAt    *time.Time `json:"resets_at,omitempty"`
+	WindowSecs  int64      `json:"window_secs,omitempty"`
+	Source      string     `json:"source,omitempty"` // "official" | "estimated"
 }
 
 // Quota holds rolling subscription caps associated with a session or provider.

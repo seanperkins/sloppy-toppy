@@ -315,6 +315,16 @@ func (m *Monitor) QuotaSnapshots(ctx context.Context, now time.Time) []*provider
 		if snap == nil {
 			continue
 		}
+		// Drop any window whose reset timestamp is already in the past.
+		if snap.Primary != nil && !snap.Primary.ResetsAt.IsZero() && !snap.Primary.ResetsAt.After(now) {
+			snap.Primary = nil
+		}
+		if snap.Secondary != nil && !snap.Secondary.ResetsAt.IsZero() && !snap.Secondary.ResetsAt.After(now) {
+			snap.Secondary = nil
+		}
+		if snap.Primary == nil && snap.Secondary == nil {
+			continue
+		}
 		m.enrichQuotaPace(snap, now)
 		out = append(out, snap)
 	}

@@ -35,9 +35,10 @@ func TestHermesNameDetectZeroActualCostAndCatalogWindow(t *testing.T) {
 	for _, a := range agents {
 		if a.SessionID == "sess-cli" {
 			cliFound = true
-			// Settled actual_cost_usd=0.0 must NOT fall through to estimated_cost_usd=9.99.
-			if a.CostUSD != 0.0 {
-				t.Fatalf("CostUSD = %v, want 0.0 (settled actual_cost_usd)", a.CostUSD)
+			// Unsettled actual_cost_usd == 0.0 falls back to estimated_cost_usd (9.99)
+			// so a live session never lies as $0.00.
+			if a.CostUSD != 9.99 {
+				t.Fatalf("CostUSD = %v, want 9.99 (fallback to estimated_cost_usd when actual=0)", a.CostUSD)
 			}
 			// Model absent from context_length_cache.yaml should consult pricing catalog (1M for opus-5).
 			if a.CtxWindow != 1_000_000 {

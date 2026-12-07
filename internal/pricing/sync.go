@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +18,15 @@ const (
 	modelsDevURL  = "https://models.dev/api.json"
 	litellmURL    = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 	openrouterURL = "https://openrouter.ai/api/v1/models"
+
+	maxCatalogBytes = 32 << 20 // 32 MiB response cap
 )
+
+var allowedSyncHosts = map[string]bool{
+	"models.dev":                true,
+	"raw.githubusercontent.com": true,
+	"openrouter.ai":             true,
+}
 
 // CacheFile is the on-disk format written by `sloppy-toppy pricing update`.
 type CacheFile struct {
@@ -37,7 +47,18 @@ type SyncResult struct {
 // failure) and atomically writes the normalized cache to cachePath.
 func UpdateCache(ctx context.Context, client *http.Client, source string, fallbacks []string, cachePath string) (*SyncResult, error) {
 	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
+		client = &http.Client{
+			Timeout: 20 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 5 {
+					return fmt.Errorf("too many redirects")
+				}
+				if req.URL.Scheme != "https" || !allowedSyncHosts[strings.ToLower(req.URL.Hostname())] {
+					return fmt.Errorf("refusing redirect to disallowed origin %s://%s", req.URL.Scheme, req.URL.Host)
+				}
+				return nil
+			},
+		}
 	}
 	order := buildSourceOrder(source, fallbacks)
 
@@ -123,20 +144,28 @@ func fetchSource(ctx context.Context, client *http.Client, src string) (map[stri
 		return nil, fmt.Errorf("HTTP %s", resp.Status)
 	}
 
+	limited := io.LimitReader(resp.Body, maxCatalogBytes)
 	switch src {
 	case "models.dev":
-		return decodeModelsDev(resp)
+		return decodeModelsDev(limited)
 	case "litellm":
-		return decodeLiteLLM(resp)
+		return decodeLiteLLM(limited)
 	case "openrouter":
-		return decodeOpenRouter(resp)
+		return decodeOpenRouter(limited)
 	default:
 		return nil, fmt.Errorf("unsupported source %q", src)
 	}
 }
 
-func decodeModelsDev(resp *http.Response) (map[string]Rates, error) {
-	// models.dev/api.json is a map[providerID]struct{ Models map[modelID]modelInfo }.
+var firstPartyProviders = map[string]bool{
+	"anthropic": true,
+	"openai":    true,
+	"google":    true,
+	"deepseek":  true,
+	"xai":       true,
+}
+
+func decodeModelsDev(r io.Reader) (map[string]Rates, error) {
 	var providers map[string]struct {
 		Models map[string]struct {
 			Cost *struct {
@@ -151,17 +180,38 @@ func decodeModelsDev(resp *http.Response) (map[string]Rates, error) {
 			} `json:"limit"`
 		} `json:"models"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&providers); err != nil {
+	if err := json.NewDecoder(r).Decode(&providers); err != nil {
 		return nil, err
 	}
 
+	// Iterate deterministically with first-party vendors applied last so
+	// official vendor prices always win over third-party reseller entries.
+	provNames := make([]string, 0, len(providers))
+	for name := range providers {
+		provNames = append(provNames, name)
+	}
+	sort.Slice(provNames, func(i, j int) bool {
+		fi, fj := firstPartyProviders[strings.ToLower(provNames[i])], firstPartyProviders[strings.ToLower(provNames[j])]
+		if fi != fj {
+			return !fi // resellers first, first-party last so first-party wins
+		}
+		return provNames[i] < provNames[j]
+	})
+
 	out := map[string]Rates{}
-	for _, prov := range providers {
-		for id, m := range prov.Models {
+	for _, pname := range provNames {
+		prov := providers[pname]
+		modelIDs := make([]string, 0, len(prov.Models))
+		for id := range prov.Models {
+			modelIDs = append(modelIDs, id)
+		}
+		sort.Strings(modelIDs)
+		for _, id := range modelIDs {
+			m := prov.Models[id]
 			if m.Cost == nil || (m.Cost.Input <= 0 && m.Cost.Output <= 0) {
 				continue
 			}
-			r := Rates{
+			rt := Rates{
 				InputPerMTok:     m.Cost.Input,
 				OutputPerMTok:    m.Cost.Output,
 				ReasoningPerMTok: m.Cost.Reasoning,
@@ -170,25 +220,25 @@ func decodeModelsDev(resp *http.Response) (map[string]Rates, error) {
 			}
 			if m.Cost.Input > 0 {
 				if m.Cost.CacheRead > 0 {
-					r.CacheReadMult = m.Cost.CacheRead / m.Cost.Input
+					rt.CacheReadMult = m.Cost.CacheRead / m.Cost.Input
 				}
 				if m.Cost.CacheWrite > 0 {
-					r.CacheWriteMult = m.Cost.CacheWrite / m.Cost.Input
+					rt.CacheWriteMult = m.Cost.CacheWrite / m.Cost.Input
 				}
 			}
 			if m.Limit != nil && m.Limit.Context > 0 {
-				r.ContextWindow = m.Limit.Context
+				rt.ContextWindow = m.Limit.Context
 			}
-			key := Normalize(id)
+			key := normalizeKey(id)
 			if key != "" {
-				out[key] = r
+				out[key] = rt
 			}
 		}
 	}
 	return out, nil
 }
 
-func decodeLiteLLM(resp *http.Response) (map[string]Rates, error) {
+func decodeLiteLLM(r io.Reader) (map[string]Rates, error) {
 	var raw map[string]struct {
 		InputCostPerToken      float64 `json:"input_cost_per_token"`
 		OutputCostPerToken     float64 `json:"output_cost_per_token"`
@@ -197,17 +247,24 @@ func decodeLiteLLM(resp *http.Response) (map[string]Rates, error) {
 		MaxInputTokens         int64   `json:"max_input_tokens"`
 		MaxTokens              int64   `json:"max_tokens"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+	if err := json.NewDecoder(r).Decode(&raw); err != nil {
 		return nil, err
 	}
+	ids := make([]string, 0, len(raw))
+	for id := range raw {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
 	out := map[string]Rates{}
-	for id, m := range raw {
+	for _, id := range ids {
+		m := raw[id]
 		if id == "sample_spec" || (m.InputCostPerToken <= 0 && m.OutputCostPerToken <= 0) {
 			continue
 		}
 		inMTok := m.InputCostPerToken * 1_000_000
 		outMTok := m.OutputCostPerToken * 1_000_000
-		r := Rates{
+		rt := Rates{
 			InputPerMTok:   inMTok,
 			OutputPerMTok:  outMTok,
 			CacheReadMult:  cacheReadMult,
@@ -215,26 +272,29 @@ func decodeLiteLLM(resp *http.Response) (map[string]Rates, error) {
 		}
 		if m.InputCostPerToken > 0 {
 			if m.CacheReadCostPerToken > 0 {
-				r.CacheReadMult = m.CacheReadCostPerToken / m.InputCostPerToken
+				rt.CacheReadMult = m.CacheReadCostPerToken / m.InputCostPerToken
 			}
 			if m.CacheWriteCostPerToken > 0 {
-				r.CacheWriteMult = m.CacheWriteCostPerToken / m.InputCostPerToken
+				rt.CacheWriteMult = m.CacheWriteCostPerToken / m.InputCostPerToken
 			}
 		}
 		if m.MaxInputTokens > 0 {
-			r.ContextWindow = m.MaxInputTokens
+			rt.ContextWindow = m.MaxInputTokens
 		} else if m.MaxTokens > 0 {
-			r.ContextWindow = m.MaxTokens
+			rt.ContextWindow = m.MaxTokens
 		}
-		key := Normalize(id)
+		key := normalizeKey(id)
 		if key != "" {
-			out[key] = r
+			// Preserve first-party bare entries over later vendor-prefixed aliases.
+			if _, exists := out[key]; !exists || !strings.Contains(id, "/") {
+				out[key] = rt
+			}
 		}
 	}
 	return out, nil
 }
 
-func decodeOpenRouter(resp *http.Response) (map[string]Rates, error) {
+func decodeOpenRouter(r io.Reader) (map[string]Rates, error) {
 	var body struct {
 		Data []struct {
 			ID            string `json:"id"`
@@ -247,7 +307,7 @@ func decodeOpenRouter(resp *http.Response) (map[string]Rates, error) {
 			} `json:"pricing"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(r).Decode(&body); err != nil {
 		return nil, err
 	}
 	out := map[string]Rates{}
@@ -257,7 +317,7 @@ func decodeOpenRouter(resp *http.Response) (map[string]Rates, error) {
 		if inPerTok <= 0 && outPerTok <= 0 {
 			continue
 		}
-		r := Rates{
+		rt := Rates{
 			InputPerMTok:   inPerTok * 1_000_000,
 			OutputPerMTok:  outPerTok * 1_000_000,
 			CacheReadMult:  cacheReadMult,
@@ -266,31 +326,54 @@ func decodeOpenRouter(resp *http.Response) (map[string]Rates, error) {
 		}
 		if inPerTok > 0 {
 			if cr, err := strconv.ParseFloat(m.Pricing.InputCacheRead, 64); err == nil && cr > 0 {
-				r.CacheReadMult = cr / inPerTok
+				rt.CacheReadMult = cr / inPerTok
 			}
 			if cw, err := strconv.ParseFloat(m.Pricing.InputCacheWrite, 64); err == nil && cw > 0 {
-				r.CacheWriteMult = cw / inPerTok
+				rt.CacheWriteMult = cw / inPerTok
 			}
 		}
-		key := Normalize(m.ID)
+		key := normalizeKey(m.ID)
 		if key != "" {
-			out[key] = r
+			out[key] = rt
 		}
 	}
 	return out, nil
 }
 
 func writeCacheAtomic(path string, cf CacheFile) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(cf, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, ".pricing-cache-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

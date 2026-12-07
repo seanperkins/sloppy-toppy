@@ -104,9 +104,10 @@ func runDoctor(argv []string, stdout, stderr io.Writer) error {
 	}
 	sort.Strings(models)
 	for _, m := range models {
+		sm := agent.Sanitize(m)
 		rep.Issues = append(rep.Issues,
 			fmt.Sprintf("%s model %q has no pricing (shown as ?) — run `sloppy-toppy pricing update` or add [pricing.models.%q] to config.toml",
-				unpriced[m], m, m))
+				agent.Sanitize(unpriced[m]), sm, sm))
 	}
 
 	if jsonOut {
@@ -198,14 +199,53 @@ func runInit(argv []string, stdout, stderr io.Writer) error {
 	if cfgPath == "" {
 		return fmt.Errorf("cannot determine home directory for config.toml")
 	}
-	if _, err := os.Stat(cfgPath); err == nil && !force {
-		return fmt.Errorf("%s already exists (use --force to overwrite or --print to preview)", cfgPath)
-	}
-	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+	dir := filepath.Dir(cfgPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
-		return err
+	if !force {
+		f, err := os.OpenFile(cfgPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			if os.IsExist(err) {
+				return fmt.Errorf("%s already exists (use --force to overwrite or --print to preview)", cfgPath)
+			}
+			return err
+		}
+		if _, err := f.WriteString(content); err != nil {
+			_ = f.Close()
+			_ = os.Remove(cfgPath)
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+	} else {
+		f, err := os.CreateTemp(dir, ".config-*.tmp")
+		if err != nil {
+			return err
+		}
+		tmp := f.Name()
+		cleanup := true
+		defer func() {
+			if cleanup {
+				_ = os.Remove(tmp)
+			}
+		}()
+		if err := f.Chmod(0o600); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if _, err := f.WriteString(content); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		if err := os.Rename(tmp, cfgPath); err != nil {
+			return err
+		}
+		cleanup = false
 	}
 	fmt.Fprintf(stdout, "wrote starter config to %s\n", cfgPath)
 	return nil
@@ -389,7 +429,7 @@ func runPricingCmd(argv []string, stdout, stderr io.Writer) error {
 		}
 		sort.Strings(models)
 		for _, m := range models {
-			fmt.Fprintf(stdout, "missing pricing: %s\n", m)
+			fmt.Fprintf(stdout, "missing pricing: %s\n", agent.Sanitize(m))
 		}
 		return &exitError{code: 1}
 

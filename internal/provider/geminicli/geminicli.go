@@ -6,10 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/seanperkins/sloppy-toppy/internal/agent"
@@ -191,8 +193,19 @@ func (p *Provider) Poll(ctx context.Context, now time.Time) ([]*agent.Agent, err
 	return out, nil
 }
 
+const maxChatFileBytes = 32 << 20 // 32 MiB cap
+
 func (p *Provider) parseFile(path string, modTime time.Time, now time.Time) *agent.Agent {
-	data, err := os.ReadFile(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxChatFileBytes))
 	if err != nil || len(data) == 0 {
 		return nil
 	}

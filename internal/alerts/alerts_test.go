@@ -12,16 +12,16 @@ import (
 
 func TestEvaluateFailOnExitCodes(t *testing.T) {
 	agents := []*agent.Agent{
-		{Provider: "claude", Instance: "app", SessionID: "s1", State: agent.StateActive, CtxUsed: 920, CtxWindow: 1000},
+		{Provider: "claude", Instance: "app", SessionID: "s1", State: agent.StateActive, CtxUsed: 850, CtxWindow: 1000},
 		{Provider: "codex", Instance: "job", SessionID: "s2", State: agent.StateStuck, CtxUsed: 100, CtxWindow: 1000},
 	}
 	quotas := []*provider.QuotaSnapshot{
 		{Provider: "codex", Primary: &provider.QuotaWindowSummary{Label: "5h", UsedPercent: 91}},
 	}
 
-	code, reasons := EvaluateFailOn([]string{"ctx>=90"}, agents, quotas)
+	code, reasons := EvaluateFailOn([]string{"ctx>=80"}, agents, quotas)
 	if code != ExitWarn || len(reasons) != 1 {
-		t.Fatalf("ctx>=90 gave (%d, %v), want (%d, 1 reason)", code, reasons, ExitWarn)
+		t.Fatalf("ctx>=80 gave (%d, %v), want (%d, 1 reason)", code, reasons, ExitWarn)
 	}
 
 	code, reasons = EvaluateFailOn([]string{"stuck", "quota>=90"}, agents, quotas)
@@ -69,5 +69,16 @@ func TestDispatcherRespectsCooldown(t *testing.T) {
 	d.Check(context.Background(), []*agent.Agent{a}, nil, t0.Add(6*time.Minute))
 	if len(notified) != 2 || len(hooked) != 2 {
 		t.Fatalf("alert did not re-fire after cooldown: notified=%d hooked=%d", len(notified), len(hooked))
+	}
+}
+
+func TestValidateRulesRejectsTypos(t *testing.T) {
+	if err := ValidateRules([]string{"stuck", "ctx>=90", "quota>=80", "cost>=25"}); err != nil {
+		t.Fatalf("valid rules rejected: %v", err)
+	}
+	for _, bad := range []string{"stuk", "ctx=>90", "ctx", "quota>=abc"} {
+		if err := ValidateRules([]string{bad}); err == nil {
+			t.Fatalf("invalid rule %q was silently accepted", bad)
+		}
 	}
 }

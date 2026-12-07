@@ -55,20 +55,40 @@ func WriteStatuslineSnapshot(path string, raw []byte, now time.Time) (*Statuslin
 	p.CapturedAt = now.UTC()
 
 	if path != "" {
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		dir := filepath.Dir(path)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, err
 		}
 		out, err := json.Marshal(&p)
 		if err != nil {
 			return nil, err
 		}
-		tmp := path + ".tmp"
-		if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		f, err := os.CreateTemp(dir, ".claude-statusline-*.tmp")
+		if err != nil {
+			return nil, err
+		}
+		tmp := f.Name()
+		cleanup := true
+		defer func() {
+			if cleanup {
+				_ = os.Remove(tmp)
+			}
+		}()
+		if err := f.Chmod(0o600); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		if _, err := f.Write(out); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		if err := f.Close(); err != nil {
 			return nil, err
 		}
 		if err := os.Rename(tmp, path); err != nil {
 			return nil, err
 		}
+		cleanup = false
 	}
 	return &p, nil
 }
@@ -123,11 +143,8 @@ func FormatStatusline(p *StatuslinePayload) string {
 	return strings.Join(parts, " · ")
 }
 
-func (p *StatuslinePayload) toQuotaSnapshot() *provider.QuotaSnapshot {
+func (p *StatuslinePayload) toQuotaSnapshot(now time.Time) *provider.QuotaSnapshot {
 	if p == nil || p.RateLimits == nil {
-		return nil
-	}
-	if p.RateLimits.FiveHour == nil && p.RateLimits.SevenDay == nil {
 		return nil
 	}
 	q := &provider.QuotaSnapshot{
@@ -139,11 +156,13 @@ func (p *StatuslinePayload) toQuotaSnapshot() *provider.QuotaSnapshot {
 		if w.ResetsAt > 0 {
 			reset = time.Unix(w.ResetsAt, 0)
 		}
-		q.Primary = &provider.QuotaWindowSummary{
-			Label:       "5h",
-			UsedPercent: w.UsedPercentage,
-			ResetsAt:    reset,
-			Source:      "official",
+		if reset.IsZero() || reset.After(now) {
+			q.Primary = &provider.QuotaWindowSummary{
+				Label:       "5h",
+				UsedPercent: w.UsedPercentage,
+				ResetsAt:    reset,
+				Source:      "official",
+			}
 		}
 	}
 	if w := p.RateLimits.SevenDay; w != nil {
@@ -151,49 +170,64 @@ func (p *StatuslinePayload) toQuotaSnapshot() *provider.QuotaSnapshot {
 		if w.ResetsAt > 0 {
 			reset = time.Unix(w.ResetsAt, 0)
 		}
-		q.Secondary = &provider.QuotaWindowSummary{
-			Label:       "7d",
-			UsedPercent: w.UsedPercentage,
-			ResetsAt:    reset,
-			Source:      "official",
+		if reset.IsZero() || reset.After(now) {
+			q.Secondary = &provider.QuotaWindowSummary{
+				Label:       "7d",
+				UsedPercent: w.UsedPercentage,
+				ResetsAt:    reset,
+				Source:      "official",
+			}
 		}
+	}
+	if q.Primary == nil && q.Secondary == nil {
+		return nil
 	}
 	return q
 }
 
-func (p *StatuslinePayload) toAgentQuota() *agent.Quota {
+func (p *StatuslinePayload) toAgentQuota(now time.Time) *agent.Quota {
 	if p == nil || p.RateLimits == nil {
-		return nil
-	}
-	if p.RateLimits.FiveHour == nil && p.RateLimits.SevenDay == nil {
 		return nil
 	}
 	q := &agent.Quota{}
 	if w := p.RateLimits.FiveHour; w != nil {
-		var reset time.Time
+		var resetPtr *time.Time
 		if w.ResetsAt > 0 {
-			reset = time.Unix(w.ResetsAt, 0)
+			t := time.Unix(w.ResetsAt, 0)
+			if !t.After(now) {
+				goto checkSevenDay
+			}
+			resetPtr = &t
 		}
 		q.Primary = &agent.QuotaWindow{
 			Label:       "5h",
 			UsedPercent: w.UsedPercentage,
-			ResetsAt:    reset,
+			ResetsAt:    resetPtr,
 			WindowSecs:  5 * 3600,
 			Source:      "official",
 		}
 	}
+checkSevenDay:
 	if w := p.RateLimits.SevenDay; w != nil {
-		var reset time.Time
+		var resetPtr *time.Time
 		if w.ResetsAt > 0 {
-			reset = time.Unix(w.ResetsAt, 0)
+			t := time.Unix(w.ResetsAt, 0)
+			if !t.After(now) {
+				goto done
+			}
+			resetPtr = &t
 		}
 		q.Secondary = &agent.QuotaWindow{
 			Label:       "7d",
 			UsedPercent: w.UsedPercentage,
-			ResetsAt:    reset,
+			ResetsAt:    resetPtr,
 			WindowSecs:  7 * 24 * 3600,
 			Source:      "official",
 		}
+	}
+done:
+	if q.Primary == nil && q.Secondary == nil {
+		return nil
 	}
 	return q
 }

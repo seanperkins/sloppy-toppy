@@ -131,12 +131,38 @@ func TestViewSanitizesProviderErrorsAndShowsQuotas(t *testing.T) {
 	}
 }
 
+func TestTUIRespectsShowHeadroomAndShowCacheHitFalse(t *testing.T) {
+	m := newModel(Options{
+		Monitor:      monitor.New(monitor.Config{}, nil, nil),
+		Sort:         agent.SortState,
+		Refresh:      time.Second,
+		Theme:        "none",
+		ShowHeadroom: false,
+		ShowCacheHit: false,
+	})
+	m.width, m.height = 120, 24
+	m.quotas = []*provider.QuotaSnapshot{
+		{Provider: "codex", Primary: &provider.QuotaWindowSummary{Label: "5h", UsedPercent: 72}},
+	}
+	if q := m.quotaLine(); q != "" {
+		t.Fatalf("quotaLine rendered when ShowHeadroom=false: %q", q)
+	}
+	a := testAgents(1)[0]
+	a.InputTokens = 100
+	a.CacheReadTokens = 900
+	if d := m.detail(a); strings.Contains(d, "cache-hit") {
+		t.Fatalf("detail rendered cache-hit when ShowCacheHit=false:\n%s", d)
+	}
+}
+
 func newTestModel(w, h int) *model {
 	m := newModel(Options{
-		Monitor: monitor.New(monitor.Config{}, nil, nil),
-		Sort:    agent.SortState,
-		Refresh: time.Second,
-		Theme:   "none",
+		Monitor:      monitor.New(monitor.Config{}, nil, nil),
+		Sort:         agent.SortState,
+		Refresh:      time.Second,
+		Theme:        "none",
+		ShowHeadroom: true,
+		ShowCacheHit: true,
 	})
 	m.width, m.height = w, h
 	m.now = time.Unix(5000, 0)

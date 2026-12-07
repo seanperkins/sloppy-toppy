@@ -58,7 +58,7 @@ sloppy-toppy --once --json              # one snapshot as JSON lines
 sloppy-toppy --watch                    # stream NDJSON snapshots continuously
 sloppy-toppy --format statusline        # compact one-liner for shell prompts / SketchyBar / Waybar
 sloppy-toppy --format tmux              # tmux status-right formatted string
-sloppy-toppy --fail-on stuck,ctx>=90    # exit 10 (warn) or 11 (stuck/crit) for cron/CI checks
+sloppy-toppy --fail-on 'stuck,ctx>=90'  # exit 10 (warn) or 11 (stuck/crit) for cron/CI checks
 sloppy-toppy -a                         # include finished sessions
 sloppy-toppy --sort cost                # sort by $/hr (state|cost|total_cost|tokens|ctx|uptime)
 sloppy-toppy --providers claude,codex   # poll specific runtimes only

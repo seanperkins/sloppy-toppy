@@ -11,7 +11,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -124,12 +123,35 @@ func (p *Provider) Detect(ctx context.Context, now time.Time) provider.DetectRep
 	}
 }
 
-// Quota implements provider.QuotaProvider returning the freshest Codex rate-limit
-// snapshot seen in rollouts.
-func (p *Provider) Quota(_ context.Context, _ time.Time) *provider.QuotaSnapshot {
+// Quota implements provider.QuotaProvider returning the freshest non-expired
+// Codex rate-limit snapshot seen in rollouts.
+func (p *Provider) Quota(_ context.Context, now time.Time) *provider.QuotaSnapshot {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.latestQuota
+	q := p.latestQuota
+	p.mu.Unlock()
+	return filterExpiredQuotaSnapshot(q, now)
+}
+
+func filterExpiredQuotaSnapshot(q *provider.QuotaSnapshot, now time.Time) *provider.QuotaSnapshot {
+	if q == nil {
+		return nil
+	}
+	out := &provider.QuotaSnapshot{
+		Provider:  q.Provider,
+		UpdatedAt: q.UpdatedAt,
+	}
+	if q.Primary != nil && (q.Primary.ResetsAt.IsZero() || q.Primary.ResetsAt.After(now)) {
+		cp := *q.Primary
+		out.Primary = &cp
+	}
+	if q.Secondary != nil && (q.Secondary.ResetsAt.IsZero() || q.Secondary.ResetsAt.After(now)) {
+		cp := *q.Secondary
+		out.Secondary = &cp
+	}
+	if out.Primary == nil && out.Secondary == nil {
+		return nil
+	}
+	return out
 }
 
 type rolloutRecord struct {
@@ -273,10 +295,10 @@ func (p *Provider) Poll(ctx context.Context, now time.Time) ([]*agent.Agent, err
 			if err != nil {
 				return nil //nolint:nilerr // skip unreadable dirs, keep walking
 			}
+			// Do NOT prune by YYYY/MM/DD folder name: `codex resume` keeps
+			// appending to a rollout under its original creation-date directory,
+			// so only the file's own ModTime is authoritative.
 			if d.IsDir() {
-				if shouldSkipDateDir(root, path, cutoff) {
-					return fs.SkipDir
-				}
 				return nil
 			}
 			if !strings.HasSuffix(path, ".jsonl") || !strings.HasPrefix(filepath.Base(path), "rollout-") {
@@ -336,45 +358,6 @@ func (p *Provider) Poll(ctx context.Context, now time.Time) ([]*agent.Agent, err
 	}
 
 	return agents, nil
-}
-
-// shouldSkipDateDir prunes YYYY / MM / DD directories older than cutoff minus a
-// 24h timezone safety margin so polling never traverses years of rollouts.
-func shouldSkipDateDir(root, path string, cutoff time.Time) bool {
-	rel, err := filepath.Rel(root, path)
-	if err != nil || rel == "." {
-		return false
-	}
-	parts := strings.Split(rel, string(filepath.Separator))
-	if len(parts) < 1 || len(parts) > 3 {
-		return false
-	}
-	year, err := strconv.Atoi(parts[0])
-	if err != nil || year < 2000 || year > 2100 {
-		return false
-	}
-	margin := cutoff.UTC().Add(-24 * time.Hour)
-	switch len(parts) {
-	case 1:
-		endOfYear := time.Date(year+1, 1, 1, 0, 0, 0, 0, time.UTC)
-		return endOfYear.Before(margin)
-	case 2:
-		month, err := strconv.Atoi(parts[1])
-		if err != nil || month < 1 || month > 12 {
-			return false
-		}
-		endOfMonth := time.Date(year, time.Month(month)+1, 1, 0, 0, 0, 0, time.UTC)
-		return endOfMonth.Before(margin)
-	case 3:
-		month, err1 := strconv.Atoi(parts[1])
-		day, err2 := strconv.Atoi(parts[2])
-		if err1 != nil || err2 != nil || month < 1 || month > 12 || day < 1 || day > 31 {
-			return false
-		}
-		endOfDay := time.Date(year, time.Month(month), day+1, 0, 0, 0, 0, time.UTC)
-		return endOfDay.Before(margin)
-	}
-	return false
 }
 
 func (p *Provider) updateFile(path string) *rolloutState {
@@ -525,10 +508,10 @@ func applyRolloutLine(st *rolloutState, line []byte) {
 }
 
 func addModelDelta(st *rolloutState, cur *codexUsage) {
+	// Even when st.model is not yet known (token_count before turn_context),
+	// record the delta under key "" so priceRollout reports CostUnknown rather
+	// than silently pricing only later tokens as a complete total.
 	model := st.model
-	if model == "" {
-		return
-	}
 	curIn := clampNonNegative(cur.InputTokens - cur.CachedInput - cur.CacheWriteInput)
 	curOut := clampNonNegative(cur.OutputTokens - cur.ReasoningOutput)
 
@@ -556,9 +539,10 @@ func addModelDelta(st *rolloutState, cur *codexUsage) {
 func parseQuota(primary, secondary *rateLimitWindow) *agent.Quota {
 	q := &agent.Quota{}
 	if primary != nil {
-		var reset time.Time
+		var resetPtr *time.Time
 		if primary.ResetsAt > 0 {
-			reset = time.Unix(primary.ResetsAt, 0)
+			t := time.Unix(primary.ResetsAt, 0)
+			resetPtr = &t
 		}
 		winSecs := primary.WindowMinutes * 60
 		if winSecs <= 0 {
@@ -567,15 +551,16 @@ func parseQuota(primary, secondary *rateLimitWindow) *agent.Quota {
 		q.Primary = &agent.QuotaWindow{
 			Label:       formatWindowLabel(winSecs, "5h"),
 			UsedPercent: primary.UsedPercent,
-			ResetsAt:    reset,
+			ResetsAt:    resetPtr,
 			WindowSecs:  winSecs,
 			Source:      "official",
 		}
 	}
 	if secondary != nil {
-		var reset time.Time
+		var resetPtr *time.Time
 		if secondary.ResetsAt > 0 {
-			reset = time.Unix(secondary.ResetsAt, 0)
+			t := time.Unix(secondary.ResetsAt, 0)
+			resetPtr = &t
 		}
 		winSecs := secondary.WindowMinutes * 60
 		if winSecs <= 0 {
@@ -584,7 +569,7 @@ func parseQuota(primary, secondary *rateLimitWindow) *agent.Quota {
 		q.Secondary = &agent.QuotaWindow{
 			Label:       formatWindowLabel(winSecs, "7d"),
 			UsedPercent: secondary.UsedPercent,
-			ResetsAt:    reset,
+			ResetsAt:    resetPtr,
 			WindowSecs:  winSecs,
 			Source:      "official",
 		}
@@ -614,18 +599,26 @@ func quotaToSnapshot(q *agent.Quota, updatedAt time.Time) *provider.QuotaSnapsho
 		UpdatedAt: updatedAt,
 	}
 	if q.Primary != nil {
+		var reset time.Time
+		if q.Primary.ResetsAt != nil {
+			reset = *q.Primary.ResetsAt
+		}
 		snap.Primary = &provider.QuotaWindowSummary{
 			Label:       q.Primary.Label,
 			UsedPercent: q.Primary.UsedPercent,
-			ResetsAt:    q.Primary.ResetsAt,
+			ResetsAt:    reset,
 			Source:      q.Primary.Source,
 		}
 	}
 	if q.Secondary != nil {
+		var reset time.Time
+		if q.Secondary.ResetsAt != nil {
+			reset = *q.Secondary.ResetsAt
+		}
 		snap.Secondary = &provider.QuotaWindowSummary{
 			Label:       q.Secondary.Label,
 			UsedPercent: q.Secondary.UsedPercent,
-			ResetsAt:    q.Secondary.ResetsAt,
+			ResetsAt:    reset,
 			Source:      q.Secondary.Source,
 		}
 	}

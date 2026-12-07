@@ -66,8 +66,32 @@ func parseRule(raw string) (parsedRule, bool) {
 	return parsedRule{}, false
 }
 
+// ValidateRules returns an error if any alert/--fail-on rule is malformed.
+func ValidateRules(rules []string) error {
+	for _, r := range rules {
+		if strings.TrimSpace(r) == "" {
+			continue
+		}
+		if _, ok := parseRule(r); !ok {
+			return fmt.Errorf("invalid alert rule %q (want stuck, ctx>=N, quota>=N, or cost>=N)", r)
+		}
+	}
+	return nil
+}
+
 // Evaluate inspects agents and quotas against rules and returns all triggered events.
 func Evaluate(rules []string, agents []*agent.Agent, quotas []*provider.QuotaSnapshot) []Event {
+	return EvaluateWithThresholds(rules, agents, quotas, 90, 90)
+}
+
+// EvaluateWithThresholds inspects agents and quotas using configurable critical thresholds.
+func EvaluateWithThresholds(rules []string, agents []*agent.Agent, quotas []*provider.QuotaSnapshot, ctxCrit, quotaCrit float64) []Event {
+	if ctxCrit <= 0 {
+		ctxCrit = 90
+	}
+	if quotaCrit <= 0 {
+		quotaCrit = 90
+	}
 	var parsed []parsedRule
 	for _, r := range rules {
 		if pr, ok := parseRule(r); ok {
@@ -87,11 +111,11 @@ func Evaluate(rules []string, agents []*agent.Agent, quotas []*provider.QuotaSna
 					events = append(events, Event{
 						Kind:      "stuck",
 						Key:       "stuck:" + a.Key(),
-						Agent:     a.Label(),
+						Agent:     agent.Sanitize(a.Label()),
 						State:     string(a.State),
 						CtxPct:    a.CtxPct(),
 						CostPerHr: a.CostRate,
-						Message:   fmt.Sprintf("%s is STUCK (idle %.0fs)", a.Label(), a.IdleSeconds),
+						Message:   fmt.Sprintf("%s is STUCK (idle %.0fs)", agent.Sanitize(a.Label()), a.IdleSeconds),
 						Severity:  ExitCrit,
 					})
 				}
@@ -103,17 +127,17 @@ func Evaluate(rules []string, agents []*agent.Agent, quotas []*provider.QuotaSna
 				}
 				if pct := a.CtxPct(); pct >= r.threshold {
 					sev := ExitWarn
-					if pct >= 95 {
+					if pct >= ctxCrit && r.threshold >= ctxCrit {
 						sev = ExitCrit
 					}
 					events = append(events, Event{
 						Kind:      "ctx",
 						Key:       "ctx:" + a.Key(),
-						Agent:     a.Label(),
+						Agent:     agent.Sanitize(a.Label()),
 						State:     string(a.State),
 						CtxPct:    pct,
 						CostPerHr: a.CostRate,
-						Message:   fmt.Sprintf("%s context at %.1f%% (>= %.0f%%)", a.Label(), pct, r.threshold),
+						Message:   fmt.Sprintf("%s context at %.1f%% (>= %.0f%%)", agent.Sanitize(a.Label()), pct, r.threshold),
 						Severity:  sev,
 					})
 				}
@@ -127,11 +151,11 @@ func Evaluate(rules []string, agents []*agent.Agent, quotas []*provider.QuotaSna
 					events = append(events, Event{
 						Kind:      "cost",
 						Key:       "cost:" + a.Key(),
-						Agent:     a.Label(),
+						Agent:     agent.Sanitize(a.Label()),
 						State:     string(a.State),
 						CtxPct:    a.CtxPct(),
 						CostPerHr: a.CostRate,
-						Message:   fmt.Sprintf("%s burning $%.2f/hr (>= $%.2f/hr)", a.Label(), a.CostRate, r.threshold),
+						Message:   fmt.Sprintf("%s burning $%.2f/hr (>= $%.2f/hr)", agent.Sanitize(a.Label()), a.CostRate, r.threshold),
 						Severity:  ExitWarn,
 					})
 				}
@@ -144,15 +168,15 @@ func Evaluate(rules []string, agents []*agent.Agent, quotas []*provider.QuotaSna
 				for _, w := range []*provider.QuotaWindowSummary{q.Primary, q.Secondary} {
 					if w != nil && w.UsedPercent >= r.threshold {
 						sev := ExitWarn
-						if w.UsedPercent >= 95 {
+						if w.UsedPercent >= quotaCrit && r.threshold >= quotaCrit {
 							sev = ExitCrit
 						}
 						events = append(events, Event{
 							Kind:     "quota",
 							Key:      fmt.Sprintf("quota:%s:%s", q.Provider, w.Label),
-							Agent:    q.Provider,
+							Agent:    agent.Sanitize(q.Provider),
 							QuotaPct: w.UsedPercent,
-							Message:  fmt.Sprintf("%s %s quota at %.0f%% (>= %.0f%%)", q.Provider, w.Label, w.UsedPercent, r.threshold),
+							Message:  fmt.Sprintf("%s %s quota at %.0f%% (>= %.0f%%)", agent.Sanitize(q.Provider), agent.Sanitize(w.Label), w.UsedPercent, r.threshold),
 							Severity: sev,
 						})
 					}
@@ -280,8 +304,18 @@ func defaultDesktopNotify(title, body string) error {
 }
 
 func defaultExecHook(ctx context.Context, cmdPath string, ev Event) error {
-	cmd := exec.CommandContext(ctx, cmdPath)
-	cmd.Env = append(os.Environ(),
+	hctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(hctx, cmdPath)
+	// Pass a minimal allowlisted environment so external alert hooks do not
+	// inherit unrelated API keys or cloud credentials from the operator's shell.
+	var env []string
+	for _, k := range []string{"PATH", "HOME", "USER", "TERM", "LANG", "TMPDIR"} {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
+	}
+	cmd.Env = append(env,
 		"SLOPPY_TOPPY_EVENT="+ev.Kind,
 		"SLOPPY_TOPPY_AGENT="+ev.Agent,
 		"SLOPPY_TOPPY_STATE="+ev.State,

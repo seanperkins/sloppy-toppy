@@ -33,15 +33,17 @@ func NewTailCache() *TailCache {
 
 // Read incrementally reads complete newline-terminated lines from path.
 //
-// If the file is unchanged (same inode, size, and modtime), Read returns
-// (false, nil) without opening or reading the file. If the file is new,
-// truncated, or replaced (inode changed), onReset is called and reading starts
-// from byte 0. Partial trailing lines without a terminating '\n' do not advance
-// the cached offset so they are re-read cleanly once the writer finishes them.
+// Non-regular files (such as FIFOs/named pipes) are rejected without blocking
+// using O_NONBLOCK. Identity and size are verified on the opened file
+// descriptor so concurrent rotation or replacement always resets cleanly to
+// offset 0 rather than attaching stale totals to a new file.
 func (c *TailCache) Read(path string, maxLine int, onReset func(), onLine func(line []byte, truncated bool)) (bool, error) {
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, nil
 	}
 	dev, ino := fileIdentity(info)
 
@@ -51,26 +53,38 @@ func (c *TailCache) Read(path string, maxLine int, onReset func(), onLine func(l
 		c.mu.Unlock()
 		return false, nil
 	}
-	var startOffset int64
-	reset := true
-	if ok && ent.dev == dev && ent.ino == ino && info.Size() >= ent.offset {
-		startOffset = ent.offset
-		reset = false
+	var cachedDev, cachedIno uint64
+	var cachedOffset int64
+	hasCached := ok
+	if ok {
+		cachedDev, cachedIno, cachedOffset = ent.dev, ent.ino, ent.offset
 	}
 	c.mu.Unlock()
 
-	f, err := os.Open(path)
+	// Open non-blocking so a swapped FIFO can never stall the poll loop.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return false, err
 	}
 	defer f.Close()
 
-	// Re-stat the opened fd so identity and size match the stream we read.
+	// Re-stat the opened fd to verify regularity and match identity against the
+	// cached offset before deciding whether to seek or reset.
 	finfo, err := f.Stat()
 	if err != nil {
 		return false, err
 	}
-	dev, ino = fileIdentity(finfo)
+	if !finfo.Mode().IsRegular() {
+		return false, nil
+	}
+	fdev, fino := fileIdentity(finfo)
+
+	reset := true
+	var startOffset int64
+	if hasCached && cachedDev == fdev && cachedIno == fino && finfo.Size() >= cachedOffset {
+		startOffset = cachedOffset
+		reset = false
+	}
 
 	if reset {
 		if onReset != nil {
@@ -112,8 +126,8 @@ func (c *TailCache) Read(path string, maxLine int, onReset func(), onLine func(l
 
 	c.mu.Lock()
 	c.entries[path] = &fileEntry{
-		dev:     dev,
-		ino:     ino,
+		dev:     fdev,
+		ino:     fino,
 		offset:  offset,
 		size:    finfo.Size(),
 		modTime: finfo.ModTime(),
@@ -140,8 +154,6 @@ func fileIdentity(info os.FileInfo) (dev, ino uint64) {
 	return 0, 0
 }
 
-// readBoundedLine reads up to the next '\n', returning exact raw bytes consumed
-// (including '\r' and '\n') while capping retained memory at max bytes.
 func readBoundedLine(r *bufio.Reader, max int) (line []byte, consumed int64, hasNewline bool, truncated bool, err error) {
 	for {
 		frag, ferr := r.ReadSlice('\n')

@@ -137,11 +137,11 @@ func (p *Provider) Quota(_ context.Context, now time.Time) *provider.QuotaSnapsh
 	if snap == nil {
 		return nil
 	}
-	// Ignore stale captures older than 24 hours.
+	// Ignore stale captures older than 24 hours and drop expired windows.
 	if !snap.CapturedAt.IsZero() && now.Sub(snap.CapturedAt) > 24*time.Hour {
 		return nil
 	}
-	return snap.toQuotaSnapshot()
+	return snap.toQuotaSnapshot(now)
 }
 
 // presentField reports whether a JSON field was present and non-null without
@@ -183,10 +183,11 @@ type messageField struct {
 }
 
 type contentBlock struct {
-	Type  string          `json:"type"`
-	ID    string          `json:"id"`
-	Name  string          `json:"name"`
-	Input json.RawMessage `json:"input"`
+	Type      string          `json:"type"`
+	ID        string          `json:"id"`
+	ToolUseID string          `json:"tool_use_id"`
+	Name      string          `json:"name"`
+	Input     json.RawMessage `json:"input"`
 }
 
 const syntheticModel = "<synthetic>"
@@ -245,6 +246,7 @@ type recordedCall struct {
 type fileSessionState struct {
 	sessionID       string
 	parentSessionID string
+	projectDir      string
 	isSubagent      bool
 	origin          string
 	title           string
@@ -268,17 +270,22 @@ type fileSessionState struct {
 
 func newFileSessionState(path string) *fileSessionState {
 	baseName := strings.TrimSuffix(filepath.Base(path), ".jsonl")
-	st := &fileSessionState{
-		sessionID: baseName,
-		perModel:  map[string]*usageBucket{},
-		seenCalls: map[string]recordedCall{},
-		seenTools: map[string]bool{},
-	}
-	// Detect <parent-uuid>/subagents/agent-*.jsonl path convention.
 	dir := filepath.Dir(path)
+	st := &fileSessionState{
+		sessionID:  baseName,
+		projectDir: dir,
+		perModel:   map[string]*usageBucket{},
+		seenCalls:  map[string]recordedCall{},
+		seenTools:  map[string]bool{},
+	}
+	// Determine subagent linkage strictly from the validated filesystem layout
+	// (<projectDir>/<parent-uuid>/subagents/agent-*.jsonl) so an untrusted
+	// transcript in one project cannot attach to a parent in another.
 	if filepath.Base(dir) == "subagents" {
+		parentDir := filepath.Dir(dir)
 		st.isSubagent = true
-		st.parentSessionID = filepath.Base(filepath.Dir(dir))
+		st.parentSessionID = filepath.Base(parentDir)
+		st.projectDir = filepath.Dir(parentDir)
 	}
 	return st
 }
@@ -357,8 +364,9 @@ func (p *Provider) Poll(ctx context.Context, now time.Time) ([]*agent.Agent, err
 			continue
 		}
 		// Skip empty stub transcripts (e.g. temp-dir init files with no model,
-		// no API calls, and no tools) so they don't appear as ghost STUCK rows.
-		if st.model == "" && st.calls == 0 && st.tools == 0 {
+		// no API calls, no tools, and no prompt) while keeping sessions that
+		// stalled after receiving a prompt before their first assistant reply.
+		if st.model == "" && st.calls == 0 && st.tools == 0 && st.title == "" {
 			continue
 		}
 		a := p.materialize(cand.path, cand.modTime, st, now)
@@ -374,9 +382,11 @@ func (p *Provider) Poll(ctx context.Context, now time.Time) ([]*agent.Agent, err
 		}
 	}
 
-	// Optionally roll up subagent transcripts into their parent session.
+	// Optionally roll up subagent transcripts into their parent session within
+	// the same project directory.
 	if p.RollUpSubagents {
-		parents := map[string]int{}
+		type parentKey struct{ projectDir, sessionID string }
+		parents := map[parentKey]int{}
 		perModelByIdx := map[int]map[string]*usageBucket{}
 		var out []*agent.Agent
 		var orphanSubs []parsedItem
@@ -388,15 +398,14 @@ func (p *Provider) Poll(ctx context.Context, now time.Time) ([]*agent.Agent, err
 			}
 			idx := len(out)
 			out = append(out, it.agent)
-			parents[it.agent.SessionID] = idx
+			parents[parentKey{projectDir: it.state.projectDir, sessionID: it.agent.SessionID}] = idx
 			perModelByIdx[idx] = cloneBuckets(it.state.perModel)
 		}
 
 		for _, sub := range orphanSubs {
-			pid := sub.state.parentSessionID
-			idx, ok := parents[pid]
+			pk := parentKey{projectDir: sub.state.projectDir, sessionID: sub.state.parentSessionID}
+			idx, ok := parents[pk]
 			if !ok {
-				// Parent outside lookback: keep subagent visible so active spend is never hidden.
 				out = append(out, sub.agent)
 				continue
 			}
@@ -428,7 +437,7 @@ func (p *Provider) Poll(ctx context.Context, now time.Time) ([]*agent.Agent, err
 				p.applyInferredEnd(out[idx], now)
 			}
 		}
-		applyStatusline(out, sl)
+		applyStatusline(out, sl, now)
 		return out, nil
 	}
 
@@ -436,15 +445,15 @@ func (p *Provider) Poll(ctx context.Context, now time.Time) ([]*agent.Agent, err
 	for _, it := range items {
 		out = append(out, it.agent)
 	}
-	applyStatusline(out, sl)
+	applyStatusline(out, sl, now)
 	return out, nil
 }
 
-func applyStatusline(agents []*agent.Agent, sl *StatuslinePayload) {
+func applyStatusline(agents []*agent.Agent, sl *StatuslinePayload, now time.Time) {
 	if sl == nil {
 		return
 	}
-	q := sl.toAgentQuota()
+	q := sl.toAgentQuota(now)
 	for _, a := range agents {
 		if q != nil {
 			a.Quota = q
@@ -575,15 +584,6 @@ func applyRecord(st *fileSessionState, r record) {
 			st.lastActivityAt = ts
 		}
 	}
-	if r.IsSidechain {
-		st.isSubagent = true
-		if r.SessionID != "" && st.parentSessionID == "" {
-			st.parentSessionID = r.SessionID
-		}
-		if r.AgentID != "" {
-			st.sessionID = r.AgentID
-		}
-	}
 	if r.CWD != "" {
 		st.cwd = r.CWD
 	}
@@ -599,32 +599,44 @@ func applyRecord(st *fileSessionState, r record) {
 		st.origin = mapOrigin(r.Entrypoint, r.Origin)
 	}
 
-	// Tool results from user turns clear any waiting hint and count tools if
-	// they were not already counted via assistant tool_use blocks.
+	// Count top-level toolUseID if present and clear any waiting hint.
 	if r.ToolUseID != "" {
 		if !st.seenTools[r.ToolUseID] {
 			st.seenTools[r.ToolUseID] = true
 			st.tools++
 		}
-		if st.lastActionDesc != "" && strings.Contains(strings.ToLower(st.lastActionDesc), "wait") {
+		if strings.Contains(strings.ToLower(st.lastActionDesc), "wait") {
 			st.lastActionDesc = ""
 		}
-	} else if bool(r.ToolResult) {
-		st.tools++
 	}
 
 	if r.Message == nil {
+		// Legacy user record with no message content but a bare toolUseResult.
+		if bool(r.ToolResult) && r.ToolUseID == "" {
+			st.tools++
+			if strings.Contains(strings.ToLower(st.lastActionDesc), "wait") {
+				st.lastActionDesc = ""
+			}
+		}
 		return
 	}
 
-	// Extract tool_use blocks from assistant content for live TOOL / WAITING visibility.
+	// Extract tool_use and tool_result blocks from message.content.
+	// Raw tool arguments (commands, URLs, queries) are deliberately NOT copied
+	// into LastActionDesc to avoid leaking secrets into telemetry and to ensure
+	// user-controlled text containing "wait" cannot suppress STUCK alerts.
 	if len(r.Message.Content) > 0 && r.Message.Content[0] == '[' {
 		var blocks []contentBlock
 		if json.Unmarshal(r.Message.Content, &blocks) == nil {
+			sawToolResultBlock := false
 			for _, blk := range blocks {
-				if blk.Type == "tool_use" && blk.Name != "" {
+				switch blk.Type {
+				case "tool_use":
+					if blk.Name == "" {
+						continue
+					}
 					st.lastTool = blk.Name
-					st.lastActionDesc = summarizeToolCall(blk.Name, blk.Input)
+					st.lastActionDesc = classifyToolAction(blk.Name)
 					if blk.ID != "" {
 						if !st.seenTools[blk.ID] {
 							st.seenTools[blk.ID] = true
@@ -633,8 +645,30 @@ func applyRecord(st *fileSessionState, r record) {
 					} else {
 						st.tools++
 					}
+				case "tool_result":
+					sawToolResultBlock = true
+					if blk.ToolUseID != "" && !st.seenTools[blk.ToolUseID] {
+						st.seenTools[blk.ToolUseID] = true
+						st.tools++
+					}
+					if strings.Contains(strings.ToLower(st.lastActionDesc), "wait") {
+						st.lastActionDesc = ""
+					}
 				}
 			}
+			// If a user turn carried a bare toolUseResult without structured
+			// tool_result blocks or top-level toolUseID, clear waiting state
+			// without double-counting an already-counted tool_use.
+			if !sawToolResultBlock && bool(r.ToolResult) && r.ToolUseID == "" {
+				if strings.Contains(strings.ToLower(st.lastActionDesc), "wait") {
+					st.lastActionDesc = ""
+				}
+			}
+		}
+	} else if st.title == "" && r.Type == "user" && len(r.Message.Content) > 0 && r.Message.Content[0] == '"' {
+		var prompt string
+		if json.Unmarshal(r.Message.Content, &prompt) == nil && prompt != "" {
+			st.title = jsonl.FirstLine(prompt)
 		}
 	}
 
@@ -713,22 +747,10 @@ func applyRecord(st *fileSessionState, r record) {
 	st.calls++
 }
 
-func summarizeToolCall(name string, rawInput json.RawMessage) string {
+func classifyToolAction(name string) string {
 	lower := strings.ToLower(name)
 	if strings.Contains(lower, "askuser") || strings.Contains(lower, "ask_user") || strings.Contains(lower, "approval") {
 		return "waiting for user input (" + name + ")"
-	}
-	if len(rawInput) == 0 {
-		return name
-	}
-	var fields map[string]any
-	if json.Unmarshal(rawInput, &fields) != nil {
-		return name
-	}
-	for _, k := range []string{"command", "file_path", "path", "pattern", "query", "url"} {
-		if v, ok := fields[k].(string); ok && v != "" {
-			return name + ": " + jsonl.FirstLine(v)
-		}
 	}
 	return name
 }

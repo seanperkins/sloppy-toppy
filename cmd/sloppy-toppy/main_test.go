@@ -82,6 +82,10 @@ func TestStatuslineSubcommandCapturesStdinAndPrints(t *testing.T) {
 
 func TestDuplicateProvidersDeduped(t *testing.T) {
 	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "cfg"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmp, "cache"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmp, "state"))
+
 	var out, errBuf bytes.Buffer
 	code := runCLI([]string{
 		"--once", "--json", "--no-spend",
@@ -92,5 +96,33 @@ func TestDuplicateProvidersDeduped(t *testing.T) {
 	}, strings.NewReader(""), &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("once json = (%d, %q, %q)", code, out.String(), errBuf.String())
+	}
+}
+
+func TestInvalidFailOnAndWatchConflictAndDisallowedAPIKeyEnv(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "cfg"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmp, "cache"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmp, "state"))
+
+	var out, errBuf bytes.Buffer
+	if code := runCLI([]string{"--once", "--no-spend", "--fail-on", "stuk"}, strings.NewReader(""), &out, &errBuf); code == 0 {
+		t.Fatalf("invalid --fail-on exited 0, want non-zero")
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"--watch", "--no-spend", "--fail-on", "stuck"}, strings.NewReader(""), &out, &errBuf); code == 0 {
+		t.Fatalf("--watch with --fail-on exited 0, want non-zero")
+	}
+
+	badCfg := filepath.Join(tmp, "bad.toml")
+	if err := os.WriteFile(badCfg, []byte("[spend.openrouter]\napi_key_env = \"AWS_SECRET_ACCESS_KEY\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"--once", "--config", badCfg}, strings.NewReader(""), &out, &errBuf); code == 0 {
+		t.Fatalf("non-OPENROUTER api_key_env exited 0, want non-zero")
 	}
 }

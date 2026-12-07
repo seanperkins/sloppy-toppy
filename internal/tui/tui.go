@@ -339,7 +339,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.agents = msg.agents
 		m.clampScroll()
 		if m.alerts != nil && m.alerts.Enabled() {
-			go m.alerts.Check(context.Background(), msg.agents, msg.quotas, msg.at)
+			agentsCopy := append([]*agent.Agent(nil), msg.agents...)
+			quotasCopy := append([]*provider.QuotaSnapshot(nil), msg.quotas...)
+			go m.alerts.Check(context.Background(), agentsCopy, quotasCopy, msg.at)
 		}
 		return m, nil
 
@@ -640,7 +642,7 @@ func (m *model) summary() string {
 }
 
 func (m *model) quotaLine() string {
-	if len(m.quotas) == 0 {
+	if !m.showHeadroom || len(m.quotas) == 0 {
 		return ""
 	}
 	pal := m.palette()
@@ -881,8 +883,10 @@ func (m *model) detail(a *agent.Agent) string {
 	}
 	ctxLine := fmt.Sprintf("model %s · window %s · ctx %.1f%% (%s)",
 		agent.Sanitize(a.Model), agent.FmtTokens(a.CtxWindow), a.CtxPct(), ctxNote)
-	if hit, ok := a.CacheHitPct(); ok {
-		ctxLine += fmt.Sprintf(" · cache-hit %.0f%%", hit)
+	if m.showCacheHit {
+		if hit, ok := a.CacheHitPct(); ok {
+			ctxLine += fmt.Sprintf(" · cache-hit %.0f%%", hit)
+		}
 	}
 	lines = append(lines, capDetail(ctxLine))
 

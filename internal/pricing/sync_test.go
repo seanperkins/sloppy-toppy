@@ -148,3 +148,32 @@ func TestUpdateCacheModelsDevAndFallback(t *testing.T) {
 		t.Fatalf("cached window = (%d, %v), want 256000", w, ok)
 	}
 }
+
+func TestNormalizePreservesNonBedrockVersionAndLocalNamespace(t *testing.T) {
+	if got := Normalize("deepseek-v3"); got != "deepseek-v3" {
+		t.Fatalf("Normalize(deepseek-v3) = %q, want deepseek-v3", got)
+	}
+	if got := Normalize("us.anthropic.claude-sonnet-4-6-v1:0"); got != "claude-sonnet-4-6" {
+		t.Fatalf("Normalize(bedrock) = %q, want claude-sonnet-4-6", got)
+	}
+
+	cat := NewCatalog()
+	zero := 0.0
+	cat.ApplyOverrides(map[string]OverrideRates{
+		"ollama/qwen3-coder": {
+			InputPerMTok:   &zero,
+			OutputPerMTok:  &zero,
+			CacheReadMult:  &zero,
+			CacheWriteMult: &zero,
+			ContextWindow:  131072,
+		},
+	})
+	now := time.Now()
+	if r, _, ok := cat.LookupWithSource("ollama/qwen3-coder", now); !ok || r.InputPerMTok != 0 {
+		t.Fatalf("ollama/qwen3-coder = (%+v, %v), want free override", r, ok)
+	}
+	// Hosted qwen3-coder MUST retain its non-zero embedded rates.
+	if r, src, ok := cat.LookupWithSource("qwen3-coder", now); !ok || src != SourceEmbedded || r.InputPerMTok <= 0 {
+		t.Fatalf("hosted qwen3-coder = (%+v, %q, %v), want embedded non-zero rates", r, src, ok)
+	}
+}

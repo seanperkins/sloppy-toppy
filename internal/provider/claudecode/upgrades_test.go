@@ -150,3 +150,51 @@ func TestSkipsEmptyStubTranscriptWithoutModelOrCalls(t *testing.T) {
 		t.Fatalf("got %d agents for empty stub transcript, want 0", len(agents))
 	}
 }
+
+func TestToolUsePlusToolResultCountedOnceAndBashWaitDoesNotSpoofWaiting(t *testing.T) {
+	now := time.Date(2026, time.August, 4, 18, 10, 0, 0, time.UTC)
+	useLine := `{"type":"assistant","timestamp":"2026-08-04T18:00:00.000Z","sessionId":"s1","requestId":"req_1","entrypoint":"sdk-cli","cwd":"/x/demo","message":{"id":"msg_1","model":"claude-opus-5","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"npm test -- --waitForAll --token=SECRET"}}],"usage":{"input_tokens":10,"output_tokens":20}}}`
+	resLine := `{"type":"user","timestamp":"2026-08-04T18:00:05.000Z","sessionId":"s1","entrypoint":"sdk-cli","cwd":"/x/demo","toolUseResult":"ok","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}}`
+	base := writeTranscript(t, "-x-demo", []string{useLine, resLine}, now)
+
+	agents, err := New(base).Poll(context.Background(), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := agents[0]
+	if a.ToolCallCount != 1 {
+		t.Fatalf("ToolCallCount = %d, want 1 (tool_use + matching tool_result must not double-count)", a.ToolCallCount)
+	}
+	if a.LastActionDesc != "Bash" {
+		t.Fatalf("LastActionDesc = %q, want %q (must not leak args or trigger wait)", a.LastActionDesc, "Bash")
+	}
+}
+
+func TestExpiredStatuslineQuotaIsDropped(t *testing.T) {
+	now := time.Date(2026, time.August, 4, 18, 10, 0, 0, time.UTC)
+	past := now.Add(-1 * time.Hour).Unix()
+	statePath := filepath.Join(t.TempDir(), "claude-statusline.json")
+	raw := []byte(`{"rate_limits":{"five_hour":{"used_percentage":98.0,"resets_at":` +
+		string(func() []byte {
+			var b [20]byte
+			n := 0
+			v := past
+			for v > 0 {
+				b[n] = byte('0' + v%10)
+				v /= 10
+				n++
+			}
+			for i, j := 0, n-1; i < j; i, j = i+1, j-1 {
+				b[i], b[j] = b[j], b[i]
+			}
+			return b[:n]
+		}()) + `}}}`)
+	if _, err := WriteStatuslineSnapshot(statePath, raw, now); err != nil {
+		t.Fatal(err)
+	}
+	p := New(t.TempDir())
+	p.StatuslineFile = statePath
+	if q := p.Quota(context.Background(), now); q != nil {
+		t.Fatalf("expired quota returned %+v, want nil", q)
+	}
+}

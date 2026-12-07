@@ -253,6 +253,16 @@ Flags:
 	if cfg.Thresholds.ActiveIdle.Duration < 0 || cfg.Thresholds.StuckIdle.Duration < 0 {
 		return fmt.Errorf("--active-idle and --stuck-idle must not be negative")
 	}
+	failRules := splitList(o.failOn)
+	if err := alerts.ValidateRules(failRules); err != nil {
+		return fmt.Errorf("--fail-on: %w", err)
+	}
+	if err := alerts.ValidateRules(cfg.Alerts.On); err != nil {
+		return fmt.Errorf("alerts.on: %w", err)
+	}
+	if o.watch && len(failRules) > 0 {
+		return fmt.Errorf("--watch cannot be combined with --fail-on")
+	}
 
 	cat, err := buildCatalog(cfg)
 	if err != nil {
@@ -265,7 +275,10 @@ Flags:
 	}
 	defer closeProviders(providers)
 
-	spends := buildSpends(cfg)
+	spends, err := buildSpends(cfg)
+	if err != nil {
+		return err
+	}
 	mon := monitor.New(monitor.Config{
 		ActiveIdle: cfg.Thresholds.ActiveIdle.Duration,
 		StuckIdle:  cfg.Thresholds.StuckIdle.Duration,
@@ -293,7 +306,7 @@ Flags:
 		if format == "" {
 			format = "table"
 		}
-		return runOnce(mon, cfg, format, splitList(o.failOn), stdout, stderr)
+		return runOnce(mon, cfg, format, failRules, stdout, stderr)
 	}
 
 	disp := alerts.NewDispatcher(alerts.Options{
@@ -467,18 +480,23 @@ func canonicalProviderName(s string) string {
 	}
 }
 
-func buildSpends(cfg *config.Config) []provider.Spend {
+func buildSpends(cfg *config.Config) ([]provider.Spend, error) {
 	if cfg.NoSpend || cfg.Spend.OpenRouter.Enabled == config.EnableFalse {
-		return nil
+		return nil, nil
 	}
 	s := openrouter.New()
-	if envName := cfg.Spend.OpenRouter.APIKeyEnv; envName != "" {
+	if envName := strings.TrimSpace(cfg.Spend.OpenRouter.APIKeyEnv); envName != "" {
+		// Restrict api_key_env to OPENROUTER_* variables so an imported config
+		// cannot read and transmit unrelated credentials to OpenRouter.
+		if !strings.HasPrefix(envName, "OPENROUTER_") {
+			return nil, fmt.Errorf("spend.openrouter.api_key_env %q must start with OPENROUTER_", envName)
+		}
 		s.APIKey = os.Getenv(envName)
 	}
 	if cfg.Spend.OpenRouter.Interval.Duration > 0 {
 		s.PollInterval = cfg.Spend.OpenRouter.Interval.Duration
 	}
-	return []provider.Spend{s}
+	return []provider.Spend{s}, nil
 }
 
 func closeProviders(providers []provider.Provider) {
@@ -527,7 +545,7 @@ func runOnce(mon *monitor.Monitor, cfg *config.Config, format string, failOn []s
 	}
 
 	for _, err := range errs {
-		fmt.Fprintln(stderr, "warning:", err)
+		fmt.Fprintln(stderr, "warning:", agent.Sanitize(err.Error()))
 	}
 	if len(errs) > 0 && len(errs) == mon.ProviderCount() {
 		return fmt.Errorf("all %d providers failed", len(errs))
@@ -536,7 +554,7 @@ func runOnce(mon *monitor.Monitor, cfg *config.Config, format string, failOn []s
 	if len(failOn) > 0 {
 		if code, reasons := alerts.EvaluateFailOn(failOn, agents, quotas); code != alerts.ExitOK {
 			for _, r := range reasons {
-				fmt.Fprintln(stderr, "alert:", r)
+				fmt.Fprintln(stderr, "alert:", agent.Sanitize(r))
 			}
 			return &exitError{code: code}
 		}
@@ -562,7 +580,7 @@ func runWatch(mon *monitor.Monitor, cfg *config.Config, stdout, stderr io.Writer
 			}
 		}
 		for _, err := range errs {
-			fmt.Fprintln(stderr, "warning:", err)
+			fmt.Fprintln(stderr, "warning:", agent.Sanitize(err.Error()))
 		}
 		return nil
 	}
