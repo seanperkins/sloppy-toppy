@@ -2,52 +2,49 @@
 //
 // Format verified on a live install (2026-08-04). Codex writes one JSONL
 // rollout per session under ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl.
-//
-// Codex is the most generous of the three providers: its `token_count`
-// events carry cumulative totals, the last call's usage, the model's own
-// context window, and current rate-limit consumption. Nothing has to be
-// inferred except cost, which it does not record.
 package codex
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
-	"io"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seanperkins/sloppy-toppy/internal/agent"
 	"github.com/seanperkins/sloppy-toppy/internal/jsonl"
 	"github.com/seanperkins/sloppy-toppy/internal/pricing"
+	"github.com/seanperkins/sloppy-toppy/internal/provider"
 )
 
 // DefaultBase is Codex's home directory.
 const DefaultBase = "~/.codex"
 
-// DefaultLookback bounds how recently a rollout must have been written to
-// count as a current session, and keeps polling proportional to live work
-// rather than to accumulated history.
+// DefaultLookback bounds how recently a rollout must have been written.
 const DefaultLookback = 12 * time.Hour
 
-// DefaultAssumeEndedAfter is how long an *interactive* rollout may sit
-// untouched before the session is treated as finished.
-//
-// Like Claude Code, Codex writes no end marker, so silence cannot distinguish
-// a finished run from a wedged one. The inference is applied only to sessions a
-// human was driving; an unattended one stays live so it can classify STUCK
-// rather than being quietly retired as DONE.
+// DefaultAssumeEndedAfter is how long an interactive rollout may sit quiet
+// before the session is treated as finished.
 const DefaultAssumeEndedAfter = time.Hour
 
-// Provider polls Codex rollouts.
+// Provider polls Codex rollouts incrementally.
 type Provider struct {
 	Base             string
+	Paths            []string
+	PathSource       string
 	Lookback         time.Duration
 	AssumeEndedAfter time.Duration
+	Catalog          *pricing.Catalog
+
+	mu          sync.Mutex
+	tail        *jsonl.TailCache
+	states      map[string]*rolloutState
+	latestQuota *provider.QuotaSnapshot
 }
 
 // New builds a Codex provider rooted at base.
@@ -59,7 +56,80 @@ func New(base string) *Provider {
 		Base:             base,
 		Lookback:         DefaultLookback,
 		AssumeEndedAfter: DefaultAssumeEndedAfter,
+		tail:             jsonl.NewTailCache(),
+		states:           map[string]*rolloutState{},
 	}
+}
+
+// Name implements provider.Provider.
+func (p *Provider) Name() string { return "codex" }
+
+func (p *Provider) bases() []string {
+	if len(p.Paths) > 0 {
+		return p.Paths
+	}
+	if p.Base != "" {
+		return []string{p.Base}
+	}
+	return []string{DefaultBase}
+}
+
+func (p *Provider) catalog() *pricing.Catalog {
+	if p.Catalog != nil {
+		return p.Catalog
+	}
+	return pricing.Default()
+}
+
+// Detect implements provider.Detector for `sloppy-toppy doctor`.
+func (p *Provider) Detect(ctx context.Context, now time.Time) provider.DetectReport {
+	bases := p.bases()
+	src := p.PathSource
+	if src == "" {
+		src = "default"
+	}
+	var existing []string
+	for _, b := range bases {
+		root := filepath.Join(jsonl.ExpandHome(b), "sessions")
+		if info, err := os.Stat(root); err == nil && info.IsDir() {
+			existing = append(existing, b)
+		}
+	}
+	if len(existing) == 0 {
+		return provider.DetectReport{
+			Name:       p.Name(),
+			Status:     provider.DetectSkipped,
+			Path:       strings.Join(bases, ", "),
+			PathSource: src,
+			Detail:     "sessions directory not found",
+		}
+	}
+	agents, _ := p.Poll(ctx, now)
+	live := 0
+	for _, a := range agents {
+		if a.EndedAt.IsZero() {
+			live++
+		}
+	}
+	detail := fmt.Sprintf("%d live / %d recent", live, len(agents))
+	if q := p.Quota(ctx, now); q != nil && q.Primary != nil {
+		detail += fmt.Sprintf(" · rate_limits: 5h %.0f%%", q.Primary.UsedPercent)
+	}
+	return provider.DetectReport{
+		Name:       p.Name(),
+		Status:     provider.DetectOK,
+		Path:       strings.Join(existing, ", "),
+		PathSource: src,
+		Detail:     detail,
+	}
+}
+
+// Quota implements provider.QuotaProvider returning the freshest Codex rate-limit
+// snapshot seen in rollouts.
+func (p *Provider) Quota(_ context.Context, _ time.Time) *provider.QuotaSnapshot {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.latestQuota
 }
 
 type rolloutRecord struct {
@@ -68,15 +138,6 @@ type rolloutRecord struct {
 	Payload   json.RawMessage `json:"payload"`
 }
 
-// sessionMeta is the session_meta payload.
-//
-// Only fields whose type is confirmed on a live install are typed here.
-// Everything else is left out deliberately: Go's decoder fails the *whole*
-// struct on a single type mismatch, so speculatively typing a field means
-// one surprise shape silently discards cwd, originator, and the session id
-// along with it. `context_window` is exactly that trap — it looks like a
-// token count but is an object ({"window_id": ...}); the real window comes
-// from the token_count event instead.
 type sessionMeta struct {
 	ID         string   `json:"id"`
 	SessionID  string   `json:"session_id"`
@@ -92,7 +153,12 @@ type gitMeta struct {
 	Branch string `json:"branch"`
 }
 
-// tokenCount is the payload of an event_msg/token_count event.
+type rateLimitWindow struct {
+	UsedPercent   float64 `json:"used_percent"`
+	ResetsAt      int64   `json:"resets_at"`
+	WindowMinutes int64   `json:"window_minutes"`
+}
+
 type tokenCount struct {
 	Type string `json:"type"`
 	Info *struct {
@@ -101,10 +167,8 @@ type tokenCount struct {
 		ModelCtxWindow  int64       `json:"model_context_window"`
 	} `json:"info"`
 	RateLimits *struct {
-		Primary *struct {
-			UsedPercent float64 `json:"used_percent"`
-			ResetsAt    int64   `json:"resets_at"`
-		} `json:"primary"`
+		Primary   *rateLimitWindow `json:"primary"`
+		Secondary *rateLimitWindow `json:"secondary"`
 	} `json:"rate_limits"`
 }
 
@@ -117,17 +181,9 @@ type codexUsage struct {
 	TotalTokens     int64 `json:"total_tokens"`
 }
 
-// componentsAgree reports whether input + output accounts for the reported
-// total, which is what establishes that cached input and reasoning output are
-// breakdowns *within* those two figures rather than additional tokens.
-//
-// This is the invariant the adapter's arithmetic depends on. It held on the
-// fixture and on every live rollout checked, but a provider-side change would
-// silently resume the double-billing it exists to prevent — so a violation
-// marks the reading incomplete rather than being ignored.
 func (u *codexUsage) componentsAgree() bool {
 	if u.TotalTokens == 0 {
-		return true // nothing reported to cross-check against
+		return true
 	}
 	return u.InputTokens+u.OutputTokens == u.TotalTokens
 }
@@ -139,191 +195,462 @@ func clampNonNegative(v int64) int64 {
 	return v
 }
 
-// turnContext carries the model in use for the turn.
 type turnContext struct {
 	Model  string `json:"model"`
 	CWD    string `json:"cwd"`
 	Effort string `json:"effort"`
 }
 
-// userMessage is used only to derive a human-readable title.
 type eventPayload struct {
 	Type    string `json:"type"`
 	Message string `json:"message"`
 }
 
+type responseItemPayload struct {
+	Type      string `json:"type"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+type rolloutState struct {
+	sessionID      string
+	instance       string
+	origin         string
+	title          string
+	model          string
+	cwd            string
+	gitBranch      string
+	startedAt      time.Time
+	lastActivityAt time.Time
+	ctxWindow      int64
+	lastTool       string
+	lastActionDesc string
+	apiCalls       int64
+	toolCalls      int64
+	incomplete     bool
+	sawAny         bool
+
+	lastTotals *codexUsage
+	lastCall   *codexUsage
+	perModel   map[string]*pricing.Usage
+	quota      *agent.Quota
+	quotaAt    time.Time
+}
+
+func newRolloutState() *rolloutState {
+	return &rolloutState{
+		perModel: map[string]*pricing.Usage{},
+	}
+}
+
 // Poll implements provider.Provider.
 func (p *Provider) Poll(ctx context.Context, now time.Time) ([]*agent.Agent, error) {
-	root := filepath.Join(jsonl.ExpandHome(p.Base), "sessions")
+	p.mu.Lock()
+	if p.tail == nil {
+		p.tail = jsonl.NewTailCache()
+	}
+	if p.states == nil {
+		p.states = map[string]*rolloutState{}
+	}
+	p.mu.Unlock()
+
 	lookback := p.Lookback
 	if lookback <= 0 {
 		lookback = DefaultLookback
 	}
 	cutoff := now.Add(-lookback)
 
-	var candidates []string
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil //nolint:nilerr // skip unreadable dirs, keep walking
-		}
-		if d.IsDir() || !strings.HasSuffix(path, ".jsonl") {
+	type candidate struct {
+		path    string
+		modTime time.Time
+	}
+	var candidates []candidate
+	seenPaths := map[string]bool{}
+
+	for _, base := range p.bases() {
+		root := filepath.Join(jsonl.ExpandHome(base), "sessions")
+		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil //nolint:nilerr // skip unreadable dirs, keep walking
+			}
+			if d.IsDir() {
+				if shouldSkipDateDir(root, path, cutoff) {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(path, ".jsonl") || !strings.HasPrefix(filepath.Base(path), "rollout-") {
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil || info.ModTime().Before(cutoff) {
+				return nil
+			}
+			if !seenPaths[path] {
+				seenPaths[path] = true
+				candidates = append(candidates, candidate{path: path, modTime: info.ModTime()})
+			}
 			return nil
+		})
+		if err != nil && !os.IsNotExist(err) {
+			return nil, err
 		}
-		if !strings.HasPrefix(filepath.Base(path), "rollout-") {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil || info.ModTime().Before(cutoff) {
-			return nil
-		}
-		candidates = append(candidates, path)
-		return nil
-	})
-	if err != nil && !os.IsNotExist(err) {
-		return nil, err
 	}
 
+	p.mu.Lock()
+	p.tail.Prune(seenPaths)
+	for path := range p.states {
+		if !seenPaths[path] {
+			delete(p.states, path)
+		}
+	}
+	p.mu.Unlock()
+
 	var agents []*agent.Agent
-	for _, path := range candidates {
+	var freshestQuota *provider.QuotaSnapshot
+	var freshestAt time.Time
+
+	for _, cand := range candidates {
 		select {
 		case <-ctx.Done():
 			return agents, ctx.Err()
 		default:
 		}
-		if a := p.parse(path, now); a != nil {
-			agents = append(agents, a)
+		st := p.updateFile(cand.path)
+		if st == nil || !st.sawAny {
+			continue
+		}
+		a := p.materialize(cand.path, cand.modTime, st, now)
+		agents = append(agents, a)
+
+		if st.quota != nil && (freshestQuota == nil || st.quotaAt.After(freshestAt)) {
+			freshestAt = st.quotaAt
+			freshestQuota = quotaToSnapshot(st.quota, st.quotaAt)
 		}
 	}
+
+	if freshestQuota != nil {
+		p.mu.Lock()
+		p.latestQuota = freshestQuota
+		p.mu.Unlock()
+	}
+
 	return agents, nil
 }
 
-func (p *Provider) parse(path string, now time.Time) *agent.Agent {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil
+// shouldSkipDateDir prunes YYYY / MM / DD directories older than cutoff minus a
+// 24h timezone safety margin so polling never traverses years of rollouts.
+func shouldSkipDateDir(root, path string, cutoff time.Time) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == "." {
+		return false
 	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return nil
+	parts := strings.Split(rel, string(filepath.Separator))
+	if len(parts) < 1 || len(parts) > 3 {
+		return false
 	}
+	year, err := strconv.Atoi(parts[0])
+	if err != nil || year < 2000 || year > 2100 {
+		return false
+	}
+	margin := cutoff.UTC().Add(-24 * time.Hour)
+	switch len(parts) {
+	case 1:
+		endOfYear := time.Date(year+1, 1, 1, 0, 0, 0, 0, time.UTC)
+		return endOfYear.Before(margin)
+	case 2:
+		month, err := strconv.Atoi(parts[1])
+		if err != nil || month < 1 || month > 12 {
+			return false
+		}
+		endOfMonth := time.Date(year, time.Month(month)+1, 1, 0, 0, 0, 0, time.UTC)
+		return endOfMonth.Before(margin)
+	case 3:
+		month, err1 := strconv.Atoi(parts[1])
+		day, err2 := strconv.Atoi(parts[2])
+		if err1 != nil || err2 != nil || month < 1 || month > 12 || day < 1 || day > 31 {
+			return false
+		}
+		endOfDay := time.Date(year, time.Month(month), day+1, 0, 0, 0, 0, time.UTC)
+		return endOfDay.Before(margin)
+	}
+	return false
+}
 
-	a := &agent.Agent{Provider: "codex"}
+func (p *Provider) updateFile(path string) *rolloutState {
+	p.mu.Lock()
+	st := p.states[path]
+	tail := p.tail
+	p.mu.Unlock()
 
-	var (
-		lastTotals *codexUsage
-		lastCall   *codexUsage
-		sawAny     bool
-	)
-
-	rd := bufio.NewReaderSize(f, jsonl.ReaderBufBytes)
-	for {
-		line, truncated, readErr := jsonl.ReadLine(rd, jsonl.MaxLineBytes)
+	_, err := tail.Read(path, jsonl.MaxLineBytes, func() {
+		st = newRolloutState()
+	}, func(line []byte, truncated bool) {
+		if st == nil {
+			st = newRolloutState()
+		}
 		if truncated {
-			// Skip the oversized line rather than ending the scan. An
-			// unchecked bufio.Scanner would stop here and report the partial
-			// session as authoritative — silently capping reported burn.
-			a.Incomplete = true
+			st.incomplete = true
 		}
-		if readErr != nil && len(line) == 0 {
-			if !errors.Is(readErr, io.EOF) {
-				a.Incomplete = true
-			}
-			break
+		if len(line) > 0 {
+			applyRolloutLine(st, line)
 		}
-		if len(line) == 0 {
-			if readErr != nil {
-				break
-			}
-			continue
-		}
-		var r rolloutRecord
-		if err := json.Unmarshal(line, &r); err != nil {
-			if readErr != nil {
-				break
-			}
-			continue
-		}
-		sawAny = true
+	})
+	if err != nil && st != nil {
+		st.incomplete = true
+	}
+	if st == nil {
+		return nil
+	}
 
-		if ts := parseTime(r.Timestamp); !ts.IsZero() {
-			if a.StartedAt.IsZero() || ts.Before(a.StartedAt) {
-				a.StartedAt = ts
+	p.mu.Lock()
+	p.states[path] = st
+	p.mu.Unlock()
+	return st
+}
+
+func applyRolloutLine(st *rolloutState, line []byte) {
+	var r rolloutRecord
+	if err := json.Unmarshal(line, &r); err != nil {
+		return
+	}
+	st.sawAny = true
+
+	ts := jsonl.ParseTime(r.Timestamp)
+	if !ts.IsZero() {
+		if st.startedAt.IsZero() || ts.Before(st.startedAt) {
+			st.startedAt = ts
+		}
+		if ts.After(st.lastActivityAt) {
+			st.lastActivityAt = ts
+		}
+	}
+
+	switch r.Type {
+	case "session_meta":
+		var m sessionMeta
+		if json.Unmarshal(r.Payload, &m) != nil {
+			return
+		}
+		if m.SessionID != "" {
+			st.sessionID = m.SessionID
+		} else if m.ID != "" {
+			st.sessionID = m.ID
+		}
+		if m.CWD != "" {
+			st.cwd = m.CWD
+			if st.instance == "" {
+				st.instance = filepath.Base(m.CWD)
 			}
-			if ts.After(a.LastActivityAt) {
-				a.LastActivityAt = ts
+		}
+		if m.Git != nil && m.Git.Branch != "" {
+			st.gitBranch = m.Git.Branch
+		}
+		if m.Source != "" {
+			st.origin = mapOrigin(m.Source)
+		} else if m.Originator != "" {
+			st.origin = mapOrigin(m.Originator)
+		}
+
+	case "turn_context":
+		var tc turnContext
+		if json.Unmarshal(r.Payload, &tc) == nil {
+			if tc.Model != "" {
+				st.model = tc.Model
+			}
+			if tc.CWD != "" && st.cwd == "" {
+				st.cwd = tc.CWD
 			}
 		}
 
-		switch r.Type {
-		case "session_meta":
-			var m sessionMeta
-			if json.Unmarshal(r.Payload, &m) != nil {
-				continue
+	case "response_item":
+		var ri responseItemPayload
+		if json.Unmarshal(r.Payload, &ri) != nil {
+			return
+		}
+		switch ri.Type {
+		case "function_call", "custom_tool_call", "local_shell_call":
+			name := ri.Name
+			if name == "" {
+				name = ri.Type
 			}
-			if m.SessionID != "" {
-				a.SessionID = m.SessionID
-			} else if m.ID != "" {
-				a.SessionID = m.ID
-			}
-			a.CWD = m.CWD
-			if m.Git != nil {
-				a.GitBranch = m.Git.Branch
-			}
-			// `source` says where the session came from ("vscode", "cli"),
-			// which is the interactivity signal; `originator` names the
-			// driving program ("acpx") and is the better fallback when
-			// source is absent.
-			if m.Source != "" {
-				a.Origin = mapOrigin(m.Source)
-			} else if m.Originator != "" {
-				a.Origin = mapOrigin(m.Originator)
-			}
-			if a.Instance == "" && m.CWD != "" {
-				a.Instance = filepath.Base(m.CWD)
-			}
+			st.lastTool = name
+			st.lastActionDesc = name
+			st.toolCalls++
+		}
 
-		case "turn_context":
-			var tc turnContext
-			if json.Unmarshal(r.Payload, &tc) == nil && tc.Model != "" {
-				a.Model = tc.Model
+	case "event_msg":
+		var probe struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(r.Payload, &probe) != nil {
+			return
+		}
+		switch probe.Type {
+		case "token_count":
+			var tc tokenCount
+			if json.Unmarshal(r.Payload, &tc) != nil {
+				return
 			}
-
-		case "event_msg":
-			var probe struct {
-				Type string `json:"type"`
-			}
-			if json.Unmarshal(r.Payload, &probe) != nil {
-				continue
-			}
-			switch probe.Type {
-			case "token_count":
-				var tc tokenCount
-				if json.Unmarshal(r.Payload, &tc) != nil || tc.Info == nil {
-					continue
-				}
+			if tc.Info != nil {
 				if tc.Info.TotalTokenUsage != nil {
-					lastTotals = tc.Info.TotalTokenUsage
+					addModelDelta(st, tc.Info.TotalTokenUsage)
+					cp := *tc.Info.TotalTokenUsage
+					st.lastTotals = &cp
+					st.apiCalls++
 				}
 				if tc.Info.LastTokenUsage != nil {
-					lastCall = tc.Info.LastTokenUsage
+					cp := *tc.Info.LastTokenUsage
+					st.lastCall = &cp
 				}
 				if tc.Info.ModelCtxWindow > 0 {
-					// Codex self-reports the window, which beats any table
-					// we could ship.
-					a.CtxWindow = tc.Info.ModelCtxWindow
-				}
-			case "user_message":
-				var ev eventPayload
-				if json.Unmarshal(r.Payload, &ev) == nil && a.Title == "" && ev.Message != "" {
-					a.Title = jsonl.FirstLine(ev.Message)
+					st.ctxWindow = tc.Info.ModelCtxWindow
 				}
 			}
+			if tc.RateLimits != nil && (tc.RateLimits.Primary != nil || tc.RateLimits.Secondary != nil) {
+				st.quota = parseQuota(tc.RateLimits.Primary, tc.RateLimits.Secondary)
+				if !ts.IsZero() {
+					st.quotaAt = ts
+				}
+			}
+		case "user_message":
+			var ev eventPayload
+			if json.Unmarshal(r.Payload, &ev) == nil && st.title == "" && ev.Message != "" {
+				st.title = jsonl.FirstLine(ev.Message)
+			}
+		case "exec_approval_request", "apply_patch_approval_request":
+			st.lastActionDesc = "waiting for user approval"
 		}
 	}
-	if !sawAny {
+}
+
+func addModelDelta(st *rolloutState, cur *codexUsage) {
+	model := st.model
+	if model == "" {
+		return
+	}
+	curIn := clampNonNegative(cur.InputTokens - cur.CachedInput - cur.CacheWriteInput)
+	curOut := clampNonNegative(cur.OutputTokens - cur.ReasoningOutput)
+
+	var prevIn, prevCached, prevCW, prevOut, prevReas int64
+	if st.lastTotals != nil {
+		prevIn = clampNonNegative(st.lastTotals.InputTokens - st.lastTotals.CachedInput - st.lastTotals.CacheWriteInput)
+		prevCached = st.lastTotals.CachedInput
+		prevCW = st.lastTotals.CacheWriteInput
+		prevOut = clampNonNegative(st.lastTotals.OutputTokens - st.lastTotals.ReasoningOutput)
+		prevReas = st.lastTotals.ReasoningOutput
+	}
+
+	b := st.perModel[model]
+	if b == nil {
+		b = &pricing.Usage{}
+		st.perModel[model] = b
+	}
+	b.Input += clampNonNegative(curIn - prevIn)
+	b.CacheRead += clampNonNegative(cur.CachedInput - prevCached)
+	b.CacheWrite += clampNonNegative(cur.CacheWriteInput - prevCW)
+	b.Output += clampNonNegative(curOut - prevOut)
+	b.Reasoning += clampNonNegative(cur.ReasoningOutput - prevReas)
+}
+
+func parseQuota(primary, secondary *rateLimitWindow) *agent.Quota {
+	q := &agent.Quota{}
+	if primary != nil {
+		var reset time.Time
+		if primary.ResetsAt > 0 {
+			reset = time.Unix(primary.ResetsAt, 0)
+		}
+		winSecs := primary.WindowMinutes * 60
+		if winSecs <= 0 {
+			winSecs = 5 * 3600
+		}
+		q.Primary = &agent.QuotaWindow{
+			Label:       formatWindowLabel(winSecs, "5h"),
+			UsedPercent: primary.UsedPercent,
+			ResetsAt:    reset,
+			WindowSecs:  winSecs,
+			Source:      "official",
+		}
+	}
+	if secondary != nil {
+		var reset time.Time
+		if secondary.ResetsAt > 0 {
+			reset = time.Unix(secondary.ResetsAt, 0)
+		}
+		winSecs := secondary.WindowMinutes * 60
+		if winSecs <= 0 {
+			winSecs = 7 * 24 * 3600
+		}
+		q.Secondary = &agent.QuotaWindow{
+			Label:       formatWindowLabel(winSecs, "7d"),
+			UsedPercent: secondary.UsedPercent,
+			ResetsAt:    reset,
+			WindowSecs:  winSecs,
+			Source:      "official",
+		}
+	}
+	return q
+}
+
+func formatWindowLabel(secs int64, fallback string) string {
+	if secs <= 0 {
+		return fallback
+	}
+	if secs%86400 == 0 {
+		return fmt.Sprintf("%dd", secs/86400)
+	}
+	if secs%3600 == 0 {
+		return fmt.Sprintf("%dh", secs/3600)
+	}
+	return fallback
+}
+
+func quotaToSnapshot(q *agent.Quota, updatedAt time.Time) *provider.QuotaSnapshot {
+	if q == nil {
 		return nil
+	}
+	snap := &provider.QuotaSnapshot{
+		Provider:  "codex",
+		UpdatedAt: updatedAt,
+	}
+	if q.Primary != nil {
+		snap.Primary = &provider.QuotaWindowSummary{
+			Label:       q.Primary.Label,
+			UsedPercent: q.Primary.UsedPercent,
+			ResetsAt:    q.Primary.ResetsAt,
+			Source:      q.Primary.Source,
+		}
+	}
+	if q.Secondary != nil {
+		snap.Secondary = &provider.QuotaWindowSummary{
+			Label:       q.Secondary.Label,
+			UsedPercent: q.Secondary.UsedPercent,
+			ResetsAt:    q.Secondary.ResetsAt,
+			Source:      q.Secondary.Source,
+		}
+	}
+	return snap
+}
+
+func (p *Provider) materialize(path string, modTime time.Time, st *rolloutState, now time.Time) *agent.Agent {
+	a := &agent.Agent{
+		Provider:       "codex",
+		SessionID:      st.sessionID,
+		Instance:       st.instance,
+		Origin:         st.origin,
+		Title:          st.title,
+		Model:          st.model,
+		CWD:            st.cwd,
+		GitBranch:      st.gitBranch,
+		StartedAt:      st.startedAt,
+		LastActivityAt: st.lastActivityAt,
+		CtxWindow:      st.ctxWindow,
+		LastTool:       st.lastTool,
+		LastActionDesc: st.lastActionDesc,
+		APICallCount:   st.apiCalls,
+		ToolCallCount:  st.toolCalls,
+		Quota:          st.quota,
+		Incomplete:     st.incomplete,
 	}
 
 	if a.SessionID == "" {
@@ -333,63 +660,42 @@ func (p *Provider) parse(path string, now time.Time) *agent.Agent {
 		a.Instance = filepath.Base(a.CWD)
 	}
 	if a.LastActivityAt.IsZero() {
-		a.LastActivityAt = info.ModTime()
+		a.LastActivityAt = modTime
 	}
 
-	if lastTotals != nil {
-		// Codex reports two overlapping breakdowns, and both must be removed
-		// to keep these fields disjoint:
-		//
-		//   input_tokens  already includes cached_input_tokens
-		//   output_tokens already includes reasoning_output_tokens
-		//
-		// The payload proves it: total_tokens == input_tokens + output_tokens
-		// exactly, with reasoning excluded from that sum (asserted in the
-		// tests). Counting reasoning as a sibling of output rather than a
-		// component of it double-bills it — at the output rate, since no
-		// shipped model sets a separate reasoning rate — which for a
-		// high-effort reasoning model is most of the output line.
-		a.InputTokens = clampNonNegative(lastTotals.InputTokens - lastTotals.CachedInput)
-		a.CacheReadTokens = lastTotals.CachedInput
-		a.CacheWriteTokens = lastTotals.CacheWriteInput
-		a.OutputTokens = clampNonNegative(lastTotals.OutputTokens - lastTotals.ReasoningOutput)
-		a.ReasoningTokens = lastTotals.ReasoningOutput
+	if st.lastTotals != nil {
+		// Both cached_input_tokens and cache_write_input_tokens are breakdowns
+		// within input_tokens (total_tokens == input_tokens + output_tokens).
+		a.InputTokens = clampNonNegative(st.lastTotals.InputTokens - st.lastTotals.CachedInput - st.lastTotals.CacheWriteInput)
+		a.CacheReadTokens = st.lastTotals.CachedInput
+		a.CacheWriteTokens = st.lastTotals.CacheWriteInput
+		a.OutputTokens = clampNonNegative(st.lastTotals.OutputTokens - st.lastTotals.ReasoningOutput)
+		a.ReasoningTokens = st.lastTotals.ReasoningOutput
 
-		if !lastTotals.componentsAgree() {
-			// The overlap assumption above no longer holds, so these totals
-			// cannot be trusted to be non-overlapping.
+		if !st.lastTotals.componentsAgree() {
 			a.Incomplete = true
 		}
 	}
 
-	// The last call's own usage is the live prefix size — a real measurement
-	// of context fill rather than a running total. Reasoning is inside output
-	// here too, so the sum needs no separate reasoning term.
-	if lastCall != nil {
-		a.CtxUsed = lastCall.InputTokens + lastCall.CacheWriteInput + lastCall.OutputTokens
+	if st.lastCall != nil {
+		// CacheWriteInput is already inside lastCall.InputTokens; do not add it again.
+		a.CtxUsed = st.lastCall.InputTokens + st.lastCall.OutputTokens
 		a.CtxAccurate = true
 	}
 
-	cost, known := pricing.Estimate(a.Model, pricing.Usage{
-		Input:      a.InputTokens,
-		Output:     a.OutputTokens,
-		CacheRead:  a.CacheReadTokens,
-		CacheWrite: a.CacheWriteTokens,
-		Reasoning:  a.ReasoningTokens,
-	}, now)
-	if known {
-		a.CostUSD, a.CostSource = cost, agent.CostEstimated
-	} else {
-		// Codex commonly runs non-Anthropic models we ship no rates for.
-		// Reporting that plainly beats implying the session was free.
-		a.CostSource = agent.CostUnknown
+	cat := p.catalog()
+	if a.CtxWindow == 0 && a.Model != "" {
+		if w, ok := cat.ContextWindow(a.Model); ok {
+			a.CtxWindow = w
+		}
 	}
+
+	a.CostUSD, a.CostSource = priceRollout(cat, st, a, now)
 
 	assumeEnded := p.AssumeEndedAfter
 	if assumeEnded <= 0 {
 		assumeEnded = DefaultAssumeEndedAfter
 	}
-	// Only interactive sessions get an inferred end; see the constant's doc.
 	if a.IsInteractive() && now.Sub(a.LastActivityAt) > assumeEnded {
 		a.EndedAt = a.LastActivityAt
 		a.EndReason = "inferred: no rollout activity"
@@ -401,28 +707,43 @@ func (p *Provider) parse(path string, now time.Time) *agent.Agent {
 	return a
 }
 
-// mapOrigin translates Codex's session source onto the interactive versus
-// autonomous distinction that STUCK detection depends on.
+func priceRollout(cat *pricing.Catalog, st *rolloutState, a *agent.Agent, now time.Time) (float64, agent.CostSource) {
+	if len(st.perModel) > 0 {
+		var total float64
+		priced := false
+		for model, u := range st.perModel {
+			if *u == (pricing.Usage{}) {
+				continue
+			}
+			cost, known := cat.Estimate(model, *u, now)
+			if !known {
+				return 0, agent.CostUnknown
+			}
+			total += cost
+			priced = true
+		}
+		if priced {
+			return total, agent.CostEstimated
+		}
+	}
+	cost, known := cat.Estimate(a.Model, pricing.Usage{
+		Input:      a.InputTokens,
+		Output:     a.OutputTokens,
+		CacheRead:  a.CacheReadTokens,
+		CacheWrite: a.CacheWriteTokens,
+		Reasoning:  a.ReasoningTokens,
+	}, now)
+	if known {
+		return cost, agent.CostEstimated
+	}
+	return 0, agent.CostUnknown
+}
+
 func mapOrigin(src string) string {
 	switch strings.ToLower(src) {
 	case "vscode", "cli", "tui", "terminal", "codex_cli_rs", "codex-cli":
-		// A human is driving, so a long idle is someone stepping away.
 		return "interactive"
 	default:
-		// Anything driving Codex programmatically (acpx, CI, a harness) has
-		// nobody watching, so a long idle there is worth flagging.
 		return src
 	}
-}
-
-func parseTime(s string) time.Time {
-	if s == "" {
-		return time.Time{}
-	}
-	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
-		if t, err := time.Parse(layout, s); err == nil {
-			return t
-		}
-	}
-	return time.Time{}
 }

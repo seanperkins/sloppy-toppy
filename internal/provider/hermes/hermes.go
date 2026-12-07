@@ -1,10 +1,5 @@
 // Package hermes reads agent sessions from Hermes state databases.
 //
-// Schema verified against a live install (2026-08-04). The `sessions` table
-// holds cumulative token counters, both an estimated and an actual cost, and
-// a per-session `source` column ("cli", "telegram", "cron") that is the real
-// signal for whether a long idle means "wedged" or "abandoned chat thread".
-//
 // All access is strictly read-only: the DSN is opened with mode=ro and the
 // adapter never issues a write.
 package hermes
@@ -20,28 +15,46 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	_ "modernc.org/sqlite" // pure-Go driver: no cgo, so binaries stay static
 
 	"github.com/seanperkins/sloppy-toppy/internal/agent"
+	"github.com/seanperkins/sloppy-toppy/internal/jsonl"
+	"github.com/seanperkins/sloppy-toppy/internal/pricing"
+	"github.com/seanperkins/sloppy-toppy/internal/provider"
 )
 
 // DefaultBase is where Hermes keeps its state unless told otherwise.
 const DefaultBase = "~/.hermes"
 
-// DefaultCtxWindow is used when a model is absent from the context cache.
+// DefaultCtxWindow is used when a model is absent from both the context cache
+// and the pricing catalog.
 const DefaultCtxWindow = 128_000
 
-// Provider polls every live Hermes install under a base directory.
-type Provider struct {
-	// Base is the Hermes home (~/.hermes), containing the default install
-	// and a profiles/ directory of additional ones.
-	Base string
+type cachedDB struct {
+	db  *sql.DB
+	pid int
+}
 
-	// DefaultCtx is the assumed context window for uncached models.
+type cachedCtxFile struct {
+	modTime time.Time
+	values  map[string]int64
+}
+
+// Provider polls every live Hermes install under configured base directories.
+type Provider struct {
+	Base       string
+	Paths      []string
+	PathSource string
 	DefaultCtx int64
+	Catalog    *pricing.Catalog
+
+	mu       sync.Mutex
+	dbs      map[string]*cachedDB
+	ctxCache map[string]*cachedCtxFile
 }
 
 // New builds a Hermes provider rooted at base.
@@ -49,61 +62,96 @@ func New(base string) *Provider {
 	if base == "" {
 		base = DefaultBase
 	}
-	return &Provider{Base: base, DefaultCtx: DefaultCtxWindow}
+	return &Provider{
+		Base:       base,
+		DefaultCtx: DefaultCtxWindow,
+		dbs:        map[string]*cachedDB{},
+		ctxCache:   map[string]*cachedCtxFile{},
+	}
+}
+
+// Name implements provider.Provider.
+func (p *Provider) Name() string { return "hermes" }
+
+// Close releases any cached read-only SQLite handles.
+func (p *Provider) Close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var firstErr error
+	for k, c := range p.dbs {
+		if err := c.db.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		delete(p.dbs, k)
+	}
+	return firstErr
+}
+
+func (p *Provider) bases() []string {
+	if len(p.Paths) > 0 {
+		return p.Paths
+	}
+	if p.Base != "" {
+		return []string{p.Base}
+	}
+	return []string{DefaultBase}
+}
+
+func (p *Provider) catalog() *pricing.Catalog {
+	if p.Catalog != nil {
+		return p.Catalog
+	}
+	return pricing.Default()
+}
+
+// Detect implements provider.Detector for `sloppy-toppy doctor`.
+func (p *Provider) Detect(ctx context.Context, now time.Time) provider.DetectReport {
+	bases := p.bases()
+	src := p.PathSource
+	if src == "" {
+		src = "default"
+	}
+	installs := p.Discover()
+	if len(installs) == 0 {
+		return provider.DetectReport{
+			Name:       p.Name(),
+			Status:     provider.DetectSkipped,
+			Path:       strings.Join(bases, ", "),
+			PathSource: src,
+			Detail:     "no live gateway.pid found",
+		}
+	}
+	agents, _ := p.Poll(ctx, now)
+	live := 0
+	for _, a := range agents {
+		if a.EndedAt.IsZero() {
+			live++
+		}
+	}
+	return provider.DetectReport{
+		Name:       p.Name(),
+		Status:     provider.DetectOK,
+		Path:       strings.Join(bases, ", "),
+		PathSource: src,
+		Detail:     fmt.Sprintf("%d profile(s) · %d live / %d total sessions", len(installs), live, len(agents)),
+	}
 }
 
 // Install is one discovered Hermes state directory with a live gateway.
 type Install struct {
-	Home       string // profile dir, or the base for the default install
+	Home       string
 	StateDB    string
 	Profile    string
 	GatewayPID int
 }
 
-// pidFile is the JSON Hermes writes to gateway.pid.
 type pidFile struct {
-	PID  int    `json:"pid"`
-	Kind string `json:"kind"`
-	// StartTime is the gateway's process start time as Hermes recorded it.
-	//
-	// It is deliberately NOT used as a PID-reuse guard. Doing that correctly
-	// needs the *live* process's start time, which has no portable Go API —
-	// and the payoff would be small: signal 0 delivers nothing, so a recycled
-	// PID at worst keeps a dead install's sessions on the board rather than
-	// touching an unrelated process. Reaching even that requires write access
-	// to gateway.pid, at which point the attacker already owns the config.
-	//
-	// It is retained because it is the field a future guard would compare, and
-	// because decoding it documents the file's real shape. An earlier comment
-	// here asserted the guard existed; it never did.
+	PID       int    `json:"pid"`
+	Kind      string `json:"kind"`
 	StartTime int64  `json:"start_time"`
 	Home      string `json:"hermes_home"`
 }
 
-// expandHome resolves a leading ~ against the user's home directory.
-func expandHome(path string) string {
-	if !strings.HasPrefix(path, "~") {
-		return path
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return path
-	}
-	if path == "~" {
-		return home
-	}
-	if strings.HasPrefix(path, "~/") {
-		return filepath.Join(home, path[2:])
-	}
-	return path
-}
-
-// processAlive reports whether pid names a running process.
-//
-// This replaces the previous /proc/<pid> existence check, which silently
-// reported every process as dead on macOS and the BSDs — making the whole
-// tool a no-op there. Signal 0 performs the permission and existence checks
-// without delivering anything, and works on every Unix.
 func processAlive(pid int) bool {
 	if pid <= 0 {
 		return false
@@ -116,8 +164,6 @@ func processAlive(pid int) bool {
 	if err == nil {
 		return true
 	}
-	// EPERM means the process exists but belongs to another user, which
-	// still counts as alive. Only ESRCH means genuinely gone.
 	return errors.Is(err, syscall.EPERM)
 }
 
@@ -133,30 +179,30 @@ func readPIDFile(path string) (pidFile, error) {
 	return pf, nil
 }
 
-// Discover returns every Hermes install that has a state DB and a live
-// gateway. Installs whose gateway has exited are skipped: their sessions are
-// history, not something currently running.
+// Discover returns every Hermes install that has a state DB and a live gateway.
 func (p *Provider) Discover() []Install {
-	base := expandHome(p.Base)
 	var installs []Install
+	seen := map[string]bool{}
 
-	// The default install lives directly under the base.
-	if inst, ok := loadInstall(base, "default"); ok {
-		installs = append(installs, inst)
-	}
-
-	// Additional profiles live under profiles/<name>/.
-	entries, err := os.ReadDir(filepath.Join(base, "profiles"))
-	if err != nil {
-		return installs
-	}
-	for _, e := range entries {
-		if !e.IsDir() {
+	for _, rawBase := range p.bases() {
+		base := jsonl.ExpandHome(rawBase)
+		if inst, ok := loadInstall(base, "default"); ok && !seen[inst.StateDB] {
+			seen[inst.StateDB] = true
+			installs = append(installs, inst)
+		}
+		entries, err := os.ReadDir(filepath.Join(base, "profiles"))
+		if err != nil {
 			continue
 		}
-		dir := filepath.Join(base, "profiles", e.Name())
-		if inst, ok := loadInstall(dir, e.Name()); ok {
-			installs = append(installs, inst)
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			dir := filepath.Join(base, "profiles", e.Name())
+			if inst, ok := loadInstall(dir, e.Name()); ok && !seen[inst.StateDB] {
+				seen[inst.StateDB] = true
+				installs = append(installs, inst)
+			}
 		}
 	}
 	return installs
@@ -179,8 +225,6 @@ func loadInstall(dir, profile string) (Install, bool) {
 	}, true
 }
 
-// sessionCols is the projection read from the sessions table. `source` is
-// included and — unlike the previous implementation — actually used.
 const sessionCols = `
 	id, source, model, started_at, ended_at, end_reason,
 	input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
@@ -188,23 +232,6 @@ const sessionCols = `
 	last_activity_at, last_activity_description, title, cwd, git_branch,
 	api_call_count, tool_call_count`
 
-// lastToolSQL finds each session's most recent tool call. messages.id is an
-// INTEGER PRIMARY KEY on the live schema, so MAX(id) is a valid proxy for
-// "most recent".
-const lastToolSQL = `
-	SELECT session_id, tool_name FROM messages
-	WHERE tool_name IS NOT NULL AND tool_name != ''
-	  AND id IN (
-	      SELECT MAX(id) FROM messages
-	      WHERE tool_name IS NOT NULL AND tool_name != ''
-	      GROUP BY session_id
-	  )`
-
-// readOnlyDSN builds a sqlite URI for path with read-only mode.
-//
-// The path is escaped rather than interpolated: a base directory containing
-// '?' or '#' would otherwise produce a malformed URI and a confusing open
-// error.
 func readOnlyDSN(path string) string {
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -213,19 +240,53 @@ func readOnlyDSN(path string) string {
 	u := url.URL{Scheme: "file", Path: abs}
 	q := url.Values{}
 	q.Set("mode", "ro")
-	// Immutable=0 keeps us honest about a DB the gateway is actively writing.
 	q.Set("_pragma", "busy_timeout(2000)")
 	return u.String() + "?" + q.Encode()
 }
 
+func (p *Provider) openDB(inst Install) (*sql.DB, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.dbs == nil {
+		p.dbs = map[string]*cachedDB{}
+	}
+	if c, ok := p.dbs[inst.StateDB]; ok && c.pid == inst.GatewayPID {
+		return c.db, nil
+	} else if ok {
+		_ = c.db.Close()
+		delete(p.dbs, inst.StateDB)
+	}
+	db, err := sql.Open("sqlite", readOnlyDSN(inst.StateDB))
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	p.dbs[inst.StateDB] = &cachedDB{db: db, pid: inst.GatewayPID}
+	return db, nil
+}
+
 // Poll implements provider.Provider, reading every live install.
 func (p *Provider) Poll(ctx context.Context, now time.Time) ([]*agent.Agent, error) {
+	installs := p.Discover()
+	activeDBs := make(map[string]bool, len(installs))
+	for _, inst := range installs {
+		activeDBs[inst.StateDB] = true
+	}
+	// Close handles for gateways that exited.
+	p.mu.Lock()
+	for path, c := range p.dbs {
+		if !activeDBs[path] {
+			_ = c.db.Close()
+			delete(p.dbs, path)
+		}
+	}
+	p.mu.Unlock()
+
 	var out []*agent.Agent
 	var firstErr error
-	for _, inst := range p.Discover() {
+	for _, inst := range installs {
 		agents, err := p.readInstall(ctx, inst, now)
 		if err != nil {
-			// One unreadable install must not blank the whole table.
 			if firstErr == nil {
 				firstErr = fmt.Errorf("hermes %s: %w", inst.Profile, err)
 			}
@@ -237,11 +298,10 @@ func (p *Provider) Poll(ctx context.Context, now time.Time) ([]*agent.Agent, err
 }
 
 func (p *Provider) readInstall(ctx context.Context, inst Install, now time.Time) ([]*agent.Agent, error) {
-	db, err := sql.Open("sqlite", readOnlyDSN(inst.StateDB))
+	db, err := p.openDB(inst)
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
 
 	rows, err := db.QueryContext(ctx, "SELECT "+sessionCols+
 		" FROM sessions WHERE model IS NOT NULL AND started_at IS NOT NULL")
@@ -250,14 +310,11 @@ func (p *Provider) readInstall(ctx context.Context, inst Install, now time.Time)
 	}
 	defer rows.Close()
 
-	ctxCache := loadContextCache(inst.Home)
-	lastTools := readLastTools(ctx, db)
-	defaultCtx := p.DefaultCtx
-	if defaultCtx <= 0 {
-		defaultCtx = DefaultCtxWindow
-	}
+	ctxCache := p.getContextCache(inst.Home)
+	cat := p.catalog()
 
 	var agents []*agent.Agent
+	var liveIDs []string
 	for rows.Next() {
 		var (
 			id, source, model                    sql.NullString
@@ -278,13 +335,19 @@ func (p *Provider) readInstall(ctx context.Context, inst Install, now time.Time)
 			return nil, err
 		}
 
+		win := modelCtxWindow(model.String, ctxCache, 0)
+		if win == 0 {
+			if cw, ok := cat.ContextWindow(model.String); ok {
+				win = cw
+			} else {
+				win = p.DefaultCtx
+			}
+		}
+
 		a := &agent.Agent{
-			Provider:  "hermes",
-			Instance:  inst.Profile,
-			SessionID: id.String,
-			// The session's own source drives STUCK classification. This is
-			// the field the previous implementation selected and discarded,
-			// leaving the heuristic keyed to the profile name instead.
+			Provider:         "hermes",
+			Instance:         inst.Profile,
+			SessionID:        id.String,
 			Origin:           source.String,
 			Title:            title.String,
 			Model:            model.String,
@@ -297,26 +360,22 @@ func (p *Provider) readInstall(ctx context.Context, inst Install, now time.Time)
 			CacheReadTokens:  cacheRead.Int64,
 			CacheWriteTokens: cacheWrite.Int64,
 			ReasoningTokens:  reasoning.Int64,
-			LastTool:         lastTools[id.String],
 			LastActionDesc:   lastDesc.String,
 			CWD:              cwd.String,
 			GitBranch:        gitBranch.String,
 			APICallCount:     apiCalls.Int64,
 			ToolCallCount:    toolCalls.Int64,
 			OwnerPID:         inst.GatewayPID,
-			CtxWindow:        modelCtxWindow(model.String, ctxCache, defaultCtx),
+			CtxWindow:        win,
 		}
 
-		// Context fill is a lower bound here: cumulative cache_read_tokens
-		// accumulate across every API call and would blow past 100%, so they
-		// are excluded. Unlike Claude Code and Codex, Hermes gives us no way
-		// to see the true current prefix — hence CtxAccurate stays false.
 		a.CtxUsed = a.InputTokens + a.OutputTokens + a.ReasoningTokens
 		a.CtxAccurate = false
 
-		// Prefer the settled figure over the running estimate.
+		// Prefer settled actual_cost_usd even when 0.0; only fall back to
+		// estimated_cost_usd when actual_cost_usd is NULL.
 		switch {
-		case actualCost.Valid && actualCost.Float64 > 0:
+		case actualCost.Valid:
 			a.CostUSD, a.CostSource = actualCost.Float64, agent.CostReported
 		case estCost.Valid:
 			a.CostUSD, a.CostSource = estCost.Float64, agent.CostReported
@@ -324,31 +383,70 @@ func (p *Provider) readInstall(ctx context.Context, inst Install, now time.Time)
 			a.CostSource = agent.CostUnknown
 		}
 
+		if a.EndedAt.IsZero() && a.SessionID != "" {
+			liveIDs = append(liveIDs, a.SessionID)
+		}
 		agents = append(agents, a)
 	}
-	return agents, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if len(liveIDs) > 0 {
+		lastTools := readLastToolsForSessions(ctx, db, liveIDs)
+		for _, a := range agents {
+			if t, ok := lastTools[a.SessionID]; ok {
+				a.LastTool = t
+			}
+		}
+	}
+	return agents, nil
 }
 
-func readLastTools(ctx context.Context, db *sql.DB) map[string]string {
+// readLastToolsForSessions scopes the messages lookup to active session IDs so
+// a large historical messages table is never full-scanned every 2s.
+func readLastToolsForSessions(ctx context.Context, db *sql.DB, ids []string) map[string]string {
 	out := map[string]string{}
-	rows, err := db.QueryContext(ctx, lastToolSQL)
-	if err != nil {
-		// The messages table is an optimisation, not a requirement.
-		return out
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var sid, tool sql.NullString
-		if err := rows.Scan(&sid, &tool); err != nil {
+	const batchSize = 200
+	for start := 0; start < len(ids); start += batchSize {
+		end := start + batchSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		batch := ids[start:end]
+		placeholders := make([]string, len(batch))
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		inClause := strings.Join(placeholders, ",")
+		query := fmt.Sprintf(`
+			SELECT m.session_id, m.tool_name
+			FROM messages m
+			JOIN (
+				SELECT session_id, MAX(id) AS max_id
+				FROM messages
+				WHERE session_id IN (%s) AND tool_name IS NOT NULL AND tool_name != ''
+				GROUP BY session_id
+			) latest ON m.id = latest.max_id`, inClause)
+
+		rows, err := db.QueryContext(ctx, query, args...)
+		if err != nil {
 			return out
 		}
-		out[sid.String] = tool.String
+		for rows.Next() {
+			var sid, tool sql.NullString
+			if err := rows.Scan(&sid, &tool); err != nil {
+				break
+			}
+			out[sid.String] = tool.String
+		}
+		_ = rows.Close()
 	}
 	return out
 }
 
-// epoch converts a nullable float epoch to a time, treating null and zero as
-// "unknown" rather than as 1970.
 func epoch(v sql.NullFloat64) time.Time {
 	if !v.Valid || v.Float64 <= 0 {
 		return time.Time{}
@@ -357,12 +455,30 @@ func epoch(v sql.NullFloat64) time.Time {
 	return time.Unix(sec, int64(frac*1e9))
 }
 
-// ---------------------------------------------------------------------------
-// context window cache
-// ---------------------------------------------------------------------------
+func (p *Provider) getContextCache(home string) map[string]int64 {
+	path := filepath.Join(home, "context_length_cache.yaml")
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil
+	}
+	p.mu.Lock()
+	if p.ctxCache == nil {
+		p.ctxCache = map[string]*cachedCtxFile{}
+	}
+	if c, ok := p.ctxCache[path]; ok && c.modTime.Equal(info.ModTime()) {
+		vals := c.values
+		p.mu.Unlock()
+		return vals
+	}
+	p.mu.Unlock()
 
-// loadContextCache parses Hermes's context_length_cache.yaml, a flat
-// `model@base_url: N` map, without taking a YAML dependency.
+	vals := loadContextCache(home)
+	p.mu.Lock()
+	p.ctxCache[path] = &cachedCtxFile{modTime: info.ModTime(), values: vals}
+	p.mu.Unlock()
+	return vals
+}
+
 func loadContextCache(home string) map[string]int64 {
 	cache := map[string]int64{}
 	data, err := os.ReadFile(filepath.Join(home, "context_length_cache.yaml"))
@@ -371,13 +487,9 @@ func loadContextCache(home string) map[string]int64 {
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		trimmed := strings.TrimSpace(line)
-		// Skip comments: without this, a leading "# cached at: 1234" is
-		// happily parsed as a model named "# cached at".
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		// Keys contain colons (model@https://host/v1), so split on the last
-		// one and require the value to be a bare integer.
 		i := strings.LastIndex(trimmed, ":")
 		if i < 0 {
 			continue
@@ -396,8 +508,6 @@ func loadContextCache(home string) map[string]int64 {
 	return cache
 }
 
-// modelCtxWindow looks up a model's window, tolerating the @base_url suffix
-// that cache keys carry.
 func modelCtxWindow(model string, cache map[string]int64, fallback int64) int64 {
 	if model == "" {
 		return fallback

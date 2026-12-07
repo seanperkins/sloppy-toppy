@@ -101,10 +101,10 @@ func TestParsesRollout(t *testing.T) {
 		t.Fatalf("ctx used = %d, want %d", a.CtxUsed, want)
 	}
 
-	// Codex reports two overlapping breakdowns; both must be removed so the
-	// Agent's fields are disjoint and nothing is billed twice.
-	if want := int64(466913 - 398336); a.InputTokens != want {
-		t.Fatalf("input tokens = %d, want %d (cached portion removed)", a.InputTokens, want)
+	// Codex reports overlapping breakdowns (cached input, cache write input,
+	// reasoning output); all must be removed so Agent's fields are disjoint.
+	if want := int64(466913 - 398336 - 100); a.InputTokens != want {
+		t.Fatalf("input tokens = %d, want %d (cached + cache_write portions removed)", a.InputTokens, want)
 	}
 	if a.CacheReadTokens != 398336 {
 		t.Fatalf("cache read = %d, want 398336", a.CacheReadTokens)
@@ -121,7 +121,7 @@ func TestParsesRollout(t *testing.T) {
 	}
 
 	// The whole subtraction rests on this identity, so assert it directly.
-	if got := a.InputTokens + a.CacheReadTokens + a.OutputTokens + a.ReasoningTokens; got != 472518 {
+	if got := a.InputTokens + a.CacheReadTokens + a.CacheWriteTokens + a.OutputTokens + a.ReasoningTokens; got != 472518 {
 		t.Fatalf("disjoint fields sum to %d, want total_tokens 472518", got)
 	}
 }
@@ -136,9 +136,8 @@ func TestBurnExcludesDoubleCountedReasoning(t *testing.T) {
 	agents, _ := New(base).Poll(context.Background(), now)
 	a := agents[0]
 
-	// input(68577) + output(1828) + reasoning(3777) = 74182.
-	// With the bug it was 68577 + 5605 + 3777 = 77959, +5.1%.
-	const want = int64(68577 + 1828 + 3777)
+	// input(68477) + cache_write(100) + output(1828) + reasoning(3777) = 74182.
+	const want = int64(68477 + 100 + 1828 + 3777)
 	if got := a.BurnTokens(); got != want {
 		t.Fatalf("burn = %d, want %d — reasoning is being counted twice", got, want)
 	}

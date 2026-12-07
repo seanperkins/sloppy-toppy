@@ -1,70 +1,51 @@
-// Package claudecode reads agent sessions from Claude Code's transcript
-// files.
+// Package claudecode reads agent sessions from Claude Code's transcript files.
 //
-// Format verified on a live install (2026-08-04). Claude Code stores one
-// JSONL transcript per session under ~/.claude/projects/<slug>/<uuid>.jsonl.
-// Unlike Hermes and Codex it keeps no cumulative counters and no cost: every
-// assistant record carries a per-API-call `usage` object, so this adapter
-// sums them and prices the result locally.
-//
-// The upside of that format is context accuracy. A call's
-// input + cache_read + cache_creation + output is the true size of the
-// prefix that call sent, so the most recent record gives real context fill
-// rather than the lower bound Hermes can offer.
+// Format verified on a live install (2026-08-04). Claude Code stores one JSONL
+// transcript per session under ~/.claude/projects/<slug>/<uuid>.jsonl and
+// optional subagent transcripts under <uuid>/subagents/agent-*.jsonl.
 package claudecode
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
-	"io"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seanperkins/sloppy-toppy/internal/agent"
 	"github.com/seanperkins/sloppy-toppy/internal/jsonl"
 	"github.com/seanperkins/sloppy-toppy/internal/pricing"
+	"github.com/seanperkins/sloppy-toppy/internal/provider"
 )
 
 // DefaultBase is Claude Code's home directory.
 const DefaultBase = "~/.claude"
 
-// DefaultLookback bounds how far back a transcript may have been touched and
-// still count as a session worth showing.
-//
-// This is a hard performance requirement, not a display preference: a live
-// install here held 2541 transcripts totalling 903 MB, of which 7 had been
-// touched in the last hour. Parsing all of them costs ~2.2s per poll, which
-// would be paid every refresh. Filtering on modification time first reduces
-// a full scan to a handful of stat calls.
+// DefaultLookback bounds how far back a transcript may have been touched.
 const DefaultLookback = 12 * time.Hour
 
-// DefaultAssumeEndedAfter is how long an *interactive* transcript may sit
-// untouched before the session is treated as finished.
-//
-// Claude Code writes no end marker — there is no terminal stop record, and the
-// last line of a finished transcript is ordinary metadata — so a completed run
-// and a wedged one are indistinguishable from file content alone. The
-// inference is therefore applied only where it is safe: a human-driven session
-// goes quiet because someone walked away, and hiding it keeps the table
-// readable.
-//
-// Unattended sessions are deliberately excluded. Marking one DONE on nothing
-// but silence would retire the exact alert this tool exists to raise; they stay
-// live and classify STUCK instead. Bound how far back they are considered with
-// --lookback rather than by guessing that quiet means finished.
+// DefaultAssumeEndedAfter is how long an interactive transcript may sit quiet
+// before the session is treated as finished.
 const DefaultAssumeEndedAfter = time.Hour
 
-// Provider polls Claude Code transcripts.
+// Provider polls Claude Code transcripts incrementally.
 type Provider struct {
-	Base     string
-	Lookback time.Duration
-	// AssumeEndedAfter marks quiet sessions as finished; see the constant.
+	Base             string
+	Paths            []string
+	PathSource       string
+	Lookback         time.Duration
 	AssumeEndedAfter time.Duration
+	RollUpSubagents  bool
+	StatuslineFile   string
+	Catalog          *pricing.Catalog
+
+	mu     sync.Mutex
+	tail   *jsonl.TailCache
+	states map[string]*fileSessionState
 }
 
 // New builds a Claude Code provider rooted at base.
@@ -76,25 +57,118 @@ func New(base string) *Provider {
 		Base:             base,
 		Lookback:         DefaultLookback,
 		AssumeEndedAfter: DefaultAssumeEndedAfter,
+		RollUpSubagents:  true,
+		tail:             jsonl.NewTailCache(),
+		states:           map[string]*fileSessionState{},
 	}
 }
 
-// record is the subset of a transcript line this adapter reads. Claude Code
-// writes many record types; everything not named here is ignored.
+// Name implements provider.Provider.
+func (p *Provider) Name() string { return "claude" }
+
+func (p *Provider) bases() []string {
+	if len(p.Paths) > 0 {
+		return p.Paths
+	}
+	if p.Base != "" {
+		return []string{p.Base}
+	}
+	return []string{DefaultBase}
+}
+
+func (p *Provider) catalog() *pricing.Catalog {
+	if p.Catalog != nil {
+		return p.Catalog
+	}
+	return pricing.Default()
+}
+
+// Detect implements provider.Detector for `sloppy-toppy doctor`.
+func (p *Provider) Detect(ctx context.Context, now time.Time) provider.DetectReport {
+	bases := p.bases()
+	src := p.PathSource
+	if src == "" {
+		src = "default"
+	}
+	var existing []string
+	for _, b := range bases {
+		root := filepath.Join(jsonl.ExpandHome(b), "projects")
+		if info, err := os.Stat(root); err == nil && info.IsDir() {
+			existing = append(existing, b)
+		}
+	}
+	if len(existing) == 0 {
+		return provider.DetectReport{
+			Name:       p.Name(),
+			Status:     provider.DetectSkipped,
+			Path:       strings.Join(bases, ", "),
+			PathSource: src,
+			Detail:     "projects directory not found",
+		}
+	}
+	agents, _ := p.Poll(ctx, now)
+	live := 0
+	for _, a := range agents {
+		if a.EndedAt.IsZero() {
+			live++
+		}
+	}
+	bridge := "not configured (run `sloppy-toppy statusline --install` for 5h/7d quotas)"
+	if p.StatuslineFile != "" {
+		if snap := ReadStatuslineSnapshot(jsonl.ExpandHome(p.StatuslineFile)); snap != nil {
+			bridge = "active"
+		}
+	}
+	return provider.DetectReport{
+		Name:       p.Name(),
+		Status:     provider.DetectOK,
+		Path:       strings.Join(existing, ", "),
+		PathSource: src,
+		Detail:     fmt.Sprintf("%d live / %d recent · statusline bridge: %s", live, len(agents), bridge),
+	}
+}
+
+// Quota implements provider.QuotaProvider using the opt-in statusline bridge.
+func (p *Provider) Quota(_ context.Context, now time.Time) *provider.QuotaSnapshot {
+	if p.StatuslineFile == "" {
+		return nil
+	}
+	snap := ReadStatuslineSnapshot(jsonl.ExpandHome(p.StatuslineFile))
+	if snap == nil {
+		return nil
+	}
+	// Ignore stale captures older than 24 hours.
+	if !snap.CapturedAt.IsZero() && now.Sub(snap.CapturedAt) > 24*time.Hour {
+		return nil
+	}
+	return snap.toQuotaSnapshot()
+}
+
+// presentField reports whether a JSON field was present and non-null without
+// retaining megabytes of tool output in memory.
+type presentField bool
+
+func (pf *presentField) UnmarshalJSON(b []byte) error {
+	*pf = len(b) > 0 && string(b) != "null"
+	return nil
+}
+
 type record struct {
-	Type       string          `json:"type"`
-	Timestamp  string          `json:"timestamp"`
-	SessionID  string          `json:"sessionId"`
-	RequestID  string          `json:"requestId"`
-	CWD        string          `json:"cwd"`
-	GitBranch  string          `json:"gitBranch"`
-	Entrypoint string          `json:"entrypoint"`
-	AITitle    string          `json:"aiTitle"`
-	LastPrompt string          `json:"lastPrompt"`
-	Origin     *originField    `json:"origin"`
-	Message    *messageField   `json:"message"`
-	ToolUseID  string          `json:"toolUseID"`
-	ToolResult json.RawMessage `json:"toolUseResult"`
+	Type        string        `json:"type"`
+	Timestamp   string        `json:"timestamp"`
+	SessionID   string        `json:"sessionId"`
+	RequestID   string        `json:"requestId"`
+	CWD         string        `json:"cwd"`
+	GitBranch   string        `json:"gitBranch"`
+	Entrypoint  string        `json:"entrypoint"`
+	AITitle     string        `json:"aiTitle"`
+	LastPrompt  string        `json:"lastPrompt"`
+	IsSidechain bool          `json:"isSidechain"`
+	AgentID     string        `json:"agentId"`
+	Origin      *originField  `json:"origin"`
+	Message     *messageField `json:"message"`
+	ToolUseID   string        `json:"toolUseID"`
+	ToolResult  presentField  `json:"toolUseResult"`
 }
 
 type originField struct {
@@ -102,192 +176,375 @@ type originField struct {
 }
 
 type messageField struct {
-	// ID together with the record's requestId identifies one API call.
-	// Claude Code emits one line per content block and repeats the same
-	// usage object on each, so this pair is what makes usage summable.
 	ID      string          `json:"id"`
 	Model   string          `json:"model"`
 	Usage   *usageField     `json:"usage"`
 	Content json.RawMessage `json:"content"`
 }
 
-// syntheticModel marks records Claude Code generates itself rather than
-// receiving from the API. They carry zero usage but would otherwise win the
-// "last model seen" race and leave the session unpriced.
-const syntheticModel = "<synthetic>"
-
-// usageField mirrors the Anthropic usage object. Cache creation is reported
-// both as a flat total and as a per-TTL breakdown; the flat field is used.
-type usageField struct {
-	InputTokens         int64 `json:"input_tokens"`
-	OutputTokens        int64 `json:"output_tokens"`
-	CacheReadTokens     int64 `json:"cache_read_input_tokens"`
-	CacheCreationTokens int64 `json:"cache_creation_input_tokens"`
+type contentBlock struct {
+	Type  string          `json:"type"`
+	ID    string          `json:"id"`
+	Name  string          `json:"name"`
+	Input json.RawMessage `json:"input"`
 }
 
-// prefixTokens is the total context this call sent — the real measure of how
-// full the window was at that moment.
+const syntheticModel = "<synthetic>"
+
+type cacheCreationBreakdown struct {
+	Ephemeral5m int64 `json:"ephemeral_5m_input_tokens"`
+	Ephemeral1h int64 `json:"ephemeral_1h_input_tokens"`
+}
+
+type usageField struct {
+	InputTokens         int64                   `json:"input_tokens"`
+	OutputTokens        int64                   `json:"output_tokens"`
+	CacheReadTokens     int64                   `json:"cache_read_input_tokens"`
+	CacheCreationTokens int64                   `json:"cache_creation_input_tokens"`
+	CacheCreation       *cacheCreationBreakdown `json:"cache_creation"`
+}
+
+func (u *usageField) cacheWrite1h() int64 {
+	if u.CacheCreation != nil && u.CacheCreation.Ephemeral1h > 0 {
+		return u.CacheCreation.Ephemeral1h
+	}
+	return 0
+}
+
+func (u *usageField) cacheWriteTotal() int64 {
+	if u.CacheCreationTokens > 0 {
+		return u.CacheCreationTokens
+	}
+	if u.CacheCreation != nil {
+		return u.CacheCreation.Ephemeral5m + u.CacheCreation.Ephemeral1h
+	}
+	return 0
+}
+
 func (u *usageField) prefixTokens() int64 {
-	return u.InputTokens + u.CacheReadTokens + u.CacheCreationTokens + u.OutputTokens
+	return u.InputTokens + u.CacheReadTokens + u.cacheWriteTotal() + u.OutputTokens
+}
+
+type usageBucket struct {
+	Input        int64
+	Output       int64
+	CacheRead    int64
+	CacheWrite   int64
+	CacheWrite1h int64
+}
+
+type recordedCall struct {
+	model        string
+	input        int64
+	output       int64
+	cacheRead    int64
+	cacheWrite   int64
+	cacheWrite1h int64
+}
+
+type fileSessionState struct {
+	sessionID       string
+	parentSessionID string
+	isSubagent      bool
+	origin          string
+	title           string
+	model           string
+	startedAt       time.Time
+	lastActivityAt  time.Time
+	cwd             string
+	gitBranch       string
+	lastTool        string
+	lastActionDesc  string
+	incomplete      bool
+	sawAny          bool
+
+	perModel  map[string]*usageBucket
+	seenCalls map[string]recordedCall
+	seenTools map[string]bool
+	lastCall  *usageField
+	calls     int64
+	tools     int64
+}
+
+func newFileSessionState(path string) *fileSessionState {
+	baseName := strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	st := &fileSessionState{
+		sessionID: baseName,
+		perModel:  map[string]*usageBucket{},
+		seenCalls: map[string]recordedCall{},
+		seenTools: map[string]bool{},
+	}
+	// Detect <parent-uuid>/subagents/agent-*.jsonl path convention.
+	dir := filepath.Dir(path)
+	if filepath.Base(dir) == "subagents" {
+		st.isSubagent = true
+		st.parentSessionID = filepath.Base(filepath.Dir(dir))
+	}
+	return st
 }
 
 // Poll implements provider.Provider.
 func (p *Provider) Poll(ctx context.Context, now time.Time) ([]*agent.Agent, error) {
-	root := filepath.Join(jsonl.ExpandHome(p.Base), "projects")
+	p.mu.Lock()
+	if p.tail == nil {
+		p.tail = jsonl.NewTailCache()
+	}
+	if p.states == nil {
+		p.states = map[string]*fileSessionState{}
+	}
+	p.mu.Unlock()
+
 	lookback := p.Lookback
 	if lookback <= 0 {
 		lookback = DefaultLookback
 	}
 	cutoff := now.Add(-lookback)
 
-	var candidates []string
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			// An unreadable project directory should not abort the walk.
-			return nil //nolint:nilerr // partial results beat no results
-		}
-		if d.IsDir() || !strings.HasSuffix(path, ".jsonl") {
+	type candidate struct {
+		path    string
+		modTime time.Time
+	}
+	var candidates []candidate
+	seenPaths := map[string]bool{}
+
+	for _, base := range p.bases() {
+		root := filepath.Join(jsonl.ExpandHome(base), "projects")
+		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil //nolint:nilerr // partial results beat no results
+			}
+			if d.IsDir() || !strings.HasSuffix(path, ".jsonl") {
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil || info.ModTime().Before(cutoff) {
+				return nil
+			}
+			if !seenPaths[path] {
+				seenPaths[path] = true
+				candidates = append(candidates, candidate{path: path, modTime: info.ModTime()})
+			}
 			return nil
+		})
+		if err != nil && !os.IsNotExist(err) {
+			return nil, err
 		}
-		info, err := d.Info()
-		if err != nil || info.ModTime().Before(cutoff) {
-			return nil
-		}
-		candidates = append(candidates, path)
-		return nil
-	})
-	if err != nil && !os.IsNotExist(err) {
-		return nil, err
 	}
 
-	var agents []*agent.Agent
-	for _, path := range candidates {
+	p.mu.Lock()
+	p.tail.Prune(seenPaths)
+	for path := range p.states {
+		if !seenPaths[path] {
+			delete(p.states, path)
+		}
+	}
+	p.mu.Unlock()
+
+	type parsedItem struct {
+		path  string
+		state *fileSessionState
+		agent *agent.Agent
+	}
+	var items []parsedItem
+	for _, cand := range candidates {
 		select {
 		case <-ctx.Done():
-			return agents, ctx.Err()
+			return nil, ctx.Err()
 		default:
 		}
-		if a := p.parse(path, now); a != nil {
-			agents = append(agents, a)
+		st := p.updateFile(cand.path)
+		if st == nil || !st.sawAny {
+			continue
+		}
+		// Skip empty stub transcripts (e.g. temp-dir init files with no model,
+		// no API calls, and no tools) so they don't appear as ghost STUCK rows.
+		if st.model == "" && st.calls == 0 && st.tools == 0 {
+			continue
+		}
+		a := p.materialize(cand.path, cand.modTime, st, now)
+		items = append(items, parsedItem{path: cand.path, state: st, agent: a})
+	}
+
+	// Attach statusline quota if available.
+	var sl *StatuslinePayload
+	if p.StatuslineFile != "" {
+		sl = ReadStatuslineSnapshot(jsonl.ExpandHome(p.StatuslineFile))
+		if sl != nil && !sl.CapturedAt.IsZero() && now.Sub(sl.CapturedAt) > 24*time.Hour {
+			sl = nil
 		}
 	}
-	return agents, nil
+
+	// Optionally roll up subagent transcripts into their parent session.
+	if p.RollUpSubagents {
+		parents := map[string]int{}
+		perModelByIdx := map[int]map[string]*usageBucket{}
+		var out []*agent.Agent
+		var orphanSubs []parsedItem
+
+		for _, it := range items {
+			if it.state.isSubagent {
+				orphanSubs = append(orphanSubs, it)
+				continue
+			}
+			idx := len(out)
+			out = append(out, it.agent)
+			parents[it.agent.SessionID] = idx
+			perModelByIdx[idx] = cloneBuckets(it.state.perModel)
+		}
+
+		for _, sub := range orphanSubs {
+			pid := sub.state.parentSessionID
+			idx, ok := parents[pid]
+			if !ok {
+				// Parent outside lookback: keep subagent visible so active spend is never hidden.
+				out = append(out, sub.agent)
+				continue
+			}
+			parent := out[idx]
+			parent.SubagentCount++
+			parent.InputTokens += sub.agent.InputTokens
+			parent.OutputTokens += sub.agent.OutputTokens
+			parent.CacheReadTokens += sub.agent.CacheReadTokens
+			parent.CacheWriteTokens += sub.agent.CacheWriteTokens
+			parent.CacheWrite1hTokens += sub.agent.CacheWrite1hTokens
+			parent.APICallCount += sub.agent.APICallCount
+			parent.ToolCallCount += sub.agent.ToolCallCount
+			if sub.agent.Incomplete {
+				parent.Incomplete = true
+			}
+			if sub.agent.LastActivityAt.After(parent.LastActivityAt) {
+				parent.LastActivityAt = sub.agent.LastActivityAt
+				if sub.agent.LastTool != "" {
+					parent.LastTool = sub.agent.LastTool
+				}
+			}
+			mergeBuckets(perModelByIdx[idx], sub.state.perModel)
+		}
+
+		cat := p.catalog()
+		for idx, buckets := range perModelByIdx {
+			if out[idx].SubagentCount > 0 {
+				out[idx].CostUSD, out[idx].CostSource = pricePerModel(cat, buckets, now)
+				p.applyInferredEnd(out[idx], now)
+			}
+		}
+		applyStatusline(out, sl)
+		return out, nil
+	}
+
+	out := make([]*agent.Agent, 0, len(items))
+	for _, it := range items {
+		out = append(out, it.agent)
+	}
+	applyStatusline(out, sl)
+	return out, nil
 }
 
-// parse reads one transcript into an Agent, returning nil if it contains no
-// usable session data.
-func (p *Provider) parse(path string, now time.Time) *agent.Agent {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil
+func applyStatusline(agents []*agent.Agent, sl *StatuslinePayload) {
+	if sl == nil {
+		return
 	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return nil
+	q := sl.toAgentQuota()
+	for _, a := range agents {
+		if q != nil {
+			a.Quota = q
+		}
+		if sl.SessionID != "" && a.SessionID == sl.SessionID {
+			if sl.Cost != nil && sl.Cost.TotalCostUSD > 0 {
+				a.CostUSD = sl.Cost.TotalCostUSD
+				a.CostSource = agent.CostReported
+			}
+		}
 	}
+}
 
-	a := &agent.Agent{
-		Provider:  "claude",
-		SessionID: strings.TrimSuffix(filepath.Base(path), ".jsonl"),
-	}
+func (p *Provider) updateFile(path string) *fileSessionState {
+	p.mu.Lock()
+	st := p.states[path]
+	tail := p.tail
+	p.mu.Unlock()
 
-	var (
-		perModel  = map[string]*usageField{} // usage summed per model, for pricing
-		seenCalls = map[string]bool{}        // dedupe key -> already counted
-		seenTools = map[string]bool{}
-		lastCall  *usageField
-		calls     int64
-		tools     int64
-		sawAny    bool
-	)
-
-	rd := bufio.NewReaderSize(f, jsonl.ReaderBufBytes)
-	for {
-		line, truncated, err := jsonl.ReadLine(rd, jsonl.MaxLineBytes)
+	_, err := tail.Read(path, jsonl.MaxLineBytes, func() {
+		st = newFileSessionState(path)
+	}, func(line []byte, truncated bool) {
+		if st == nil {
+			st = newFileSessionState(path)
+		}
 		if truncated {
-			// An oversized line is skipped, not fatal. Ending the scan here
-			// (which is what an unchecked bufio.Scanner does) would freeze the
-			// session's reported spend at its pre-truncation value forever,
-			// with no error anywhere — a monitoring bypass.
-			a.Incomplete = true
+			st.incomplete = true
 		}
 		if len(line) > 0 {
 			if r, ok := decodeRecord(line); ok {
-				sawAny = true
-				applyRecord(a, r, perModel, seenCalls, seenTools, &lastCall, &calls, &tools)
+				st.sawAny = true
+				applyRecord(st, r)
 			}
-			// A record that fails to decode is normal on a live session: the
-			// agent may be mid-write on the final line.
 		}
-		if err != nil {
-			if !errors.Is(err, io.EOF) {
-				// A genuine read error means we saw only part of the file.
-				a.Incomplete = true
-			}
-			break
-		}
+	})
+	if err != nil && st != nil {
+		st.incomplete = true
 	}
-	if !sawAny {
+
+	// Also handle a single-line file that had no trailing newline (e.g. partial write)
+	// when tail cache did not advance because no '\n' existed yet.
+	if st == nil {
 		return nil
 	}
 
-	// Transcripts carry no explicit end marker, so file modification time is
-	// the best available "last touched" signal when records lack timestamps.
+	p.mu.Lock()
+	p.states[path] = st
+	p.mu.Unlock()
+	return st
+}
+
+func (p *Provider) materialize(path string, modTime time.Time, st *fileSessionState, now time.Time) *agent.Agent {
+	a := &agent.Agent{
+		Provider:        "claude",
+		SessionID:       st.sessionID,
+		ParentSessionID: st.parentSessionID,
+		IsSubagent:      st.isSubagent,
+		Origin:          st.origin,
+		Title:           st.title,
+		Model:           st.model,
+		StartedAt:       st.startedAt,
+		LastActivityAt:  st.lastActivityAt,
+		CWD:             st.cwd,
+		GitBranch:       st.gitBranch,
+		LastTool:        st.lastTool,
+		LastActionDesc:  st.lastActionDesc,
+		APICallCount:    st.calls,
+		ToolCallCount:   st.tools,
+		Incomplete:      st.incomplete,
+	}
+
 	if a.LastActivityAt.IsZero() {
-		a.LastActivityAt = info.ModTime()
+		a.LastActivityAt = modTime
 	}
 
-	// Sum the per-model buckets into the session totals.
-	for _, u := range perModel {
-		a.InputTokens += u.InputTokens
-		a.OutputTokens += u.OutputTokens
-		a.CacheReadTokens += u.CacheReadTokens
-		a.CacheWriteTokens += u.CacheCreationTokens
+	for _, u := range st.perModel {
+		a.InputTokens += u.Input
+		a.OutputTokens += u.Output
+		a.CacheReadTokens += u.CacheRead
+		a.CacheWriteTokens += u.CacheWrite
+		a.CacheWrite1hTokens += u.CacheWrite1h
 	}
-	a.APICallCount = calls
-	a.ToolCallCount = tools
 
-	// The project slug flattens path separators to dashes and is therefore
-	// not reversible; cwd is recorded in the transcript itself and is exact.
 	if a.CWD != "" {
 		a.Instance = filepath.Base(a.CWD)
 	} else {
 		a.Instance = projectLabel(filepath.Dir(path))
 	}
 
-	// The last call's prefix is a real measurement of context fill, not an
-	// approximation — flag it as such so the UI need not hedge.
-	if lastCall != nil {
-		a.CtxUsed = lastCall.prefixTokens()
+	if st.lastCall != nil {
+		a.CtxUsed = st.lastCall.prefixTokens()
 		a.CtxAccurate = true
 	}
-	if w, ok := pricing.ContextWindow(a.Model); ok {
+	cat := p.catalog()
+	if w, ok := cat.ContextWindow(a.Model); ok {
 		a.CtxWindow = w
 	}
 
-	// Price each model's own tokens at its own rates. A session that switched
-	// models — 10% of live transcripts do — would otherwise be billed entirely
-	// at whichever model happened to write last, in either direction.
-	a.CostUSD, a.CostSource = pricePerModel(perModel, now)
-
-	// Only infer an end for sessions a human was driving: they stop because
-	// someone walked away, and hiding them is what keeps the table readable.
-	//
-	// For an unattended session there is no such inference to make. Nothing in
-	// a transcript distinguishes "finished cleanly" from "wedged" — there is no
-	// terminal stop marker — so calling it DONE would silently retire exactly
-	// the alert this tool exists to raise. Left live, it stays STUCK and
-	// visible; use --lookback to bound how far back sessions are considered.
-	assumeEnded := p.AssumeEndedAfter
-	if assumeEnded <= 0 {
-		assumeEnded = DefaultAssumeEndedAfter
-	}
-	if a.IsInteractive() && now.Sub(a.LastActivityAt) > assumeEnded {
-		a.EndedAt = a.LastActivityAt
-		a.EndReason = "inferred: no transcript activity"
-	}
+	a.CostUSD, a.CostSource = pricePerModel(cat, st.perModel, now)
+	p.applyInferredEnd(a, now)
 
 	if a.Title == "" {
 		a.Title = a.SessionID
@@ -295,113 +552,238 @@ func (p *Provider) parse(path string, now time.Time) *agent.Agent {
 	return a
 }
 
-// applyRecord folds one decoded transcript record into the agent under
-// construction.
-func applyRecord(
-	a *agent.Agent, r record,
-	perModel map[string]*usageField,
-	seenCalls, seenTools map[string]bool,
-	lastCall **usageField, calls, tools *int64,
-) {
-	if ts := parseTime(r.Timestamp); !ts.IsZero() {
-		if a.StartedAt.IsZero() || ts.Before(a.StartedAt) {
-			a.StartedAt = ts
+func (p *Provider) applyInferredEnd(a *agent.Agent, now time.Time) {
+	assumeEnded := p.AssumeEndedAfter
+	if assumeEnded <= 0 {
+		assumeEnded = DefaultAssumeEndedAfter
+	}
+	if a.IsInteractive() && now.Sub(a.LastActivityAt) > assumeEnded {
+		a.EndedAt = a.LastActivityAt
+		a.EndReason = "inferred: no transcript activity"
+	} else {
+		a.EndedAt = time.Time{}
+		a.EndReason = ""
+	}
+}
+
+func applyRecord(st *fileSessionState, r record) {
+	if ts := jsonl.ParseTime(r.Timestamp); !ts.IsZero() {
+		if st.startedAt.IsZero() || ts.Before(st.startedAt) {
+			st.startedAt = ts
 		}
-		if ts.After(a.LastActivityAt) {
-			a.LastActivityAt = ts
+		if ts.After(st.lastActivityAt) {
+			st.lastActivityAt = ts
+		}
+	}
+	if r.IsSidechain {
+		st.isSubagent = true
+		if r.SessionID != "" && st.parentSessionID == "" {
+			st.parentSessionID = r.SessionID
+		}
+		if r.AgentID != "" {
+			st.sessionID = r.AgentID
 		}
 	}
 	if r.CWD != "" {
-		a.CWD = r.CWD
+		st.cwd = r.CWD
 	}
 	if r.GitBranch != "" && r.GitBranch != "HEAD" {
-		a.GitBranch = r.GitBranch
+		st.gitBranch = r.GitBranch
 	}
 	if r.AITitle != "" {
-		a.Title = r.AITitle
-	} else if a.Title == "" && r.LastPrompt != "" {
-		a.Title = jsonl.FirstLine(r.LastPrompt)
+		st.title = r.AITitle
+	} else if st.title == "" && r.LastPrompt != "" {
+		st.title = jsonl.FirstLine(r.LastPrompt)
 	}
 	if r.Entrypoint != "" {
-		a.Origin = mapOrigin(r.Entrypoint, r.Origin)
+		st.origin = mapOrigin(r.Entrypoint, r.Origin)
 	}
 
-	// Tool lines repeat per content block too, so count distinct tool uses.
+	// Tool results from user turns clear any waiting hint and count tools if
+	// they were not already counted via assistant tool_use blocks.
 	if r.ToolUseID != "" {
-		if !seenTools[r.ToolUseID] {
-			seenTools[r.ToolUseID] = true
-			*tools++
+		if !st.seenTools[r.ToolUseID] {
+			st.seenTools[r.ToolUseID] = true
+			st.tools++
 		}
-	} else if len(r.ToolResult) > 0 {
-		*tools++
+		if st.lastActionDesc != "" && strings.Contains(strings.ToLower(st.lastActionDesc), "wait") {
+			st.lastActionDesc = ""
+		}
+	} else if bool(r.ToolResult) {
+		st.tools++
 	}
 
 	if r.Message == nil {
 		return
 	}
-	// A synthetic record is Claude Code's own bookkeeping; letting it win the
-	// "current model" race leaves the session unpriced and its window unknown.
-	if r.Message.Model != "" && r.Message.Model != syntheticModel {
-		a.Model = r.Message.Model
+
+	// Extract tool_use blocks from assistant content for live TOOL / WAITING visibility.
+	if len(r.Message.Content) > 0 && r.Message.Content[0] == '[' {
+		var blocks []contentBlock
+		if json.Unmarshal(r.Message.Content, &blocks) == nil {
+			for _, blk := range blocks {
+				if blk.Type == "tool_use" && blk.Name != "" {
+					st.lastTool = blk.Name
+					st.lastActionDesc = summarizeToolCall(blk.Name, blk.Input)
+					if blk.ID != "" {
+						if !st.seenTools[blk.ID] {
+							st.seenTools[blk.ID] = true
+							st.tools++
+						}
+					} else {
+						st.tools++
+					}
+				}
+			}
+		}
+	}
+
+	// Ignore Claude Code's internal <synthetic> records completely so they
+	// never clobber Model, zero CtxUsed, or inflate APICallCount.
+	if r.Message.Model == syntheticModel {
+		return
+	}
+	if r.Message.Model != "" {
+		st.model = r.Message.Model
 	}
 
 	u := r.Message.Usage
 	if u == nil {
 		return
 	}
-	// One API call is written as several lines, one per content block, each
-	// repeating an identical usage object. Counting them all inflates tokens,
-	// cost and every derived rate by roughly the number of blocks.
-	key := r.Message.ID + "\x00" + r.RequestID
-	if r.Message.ID == "" && r.RequestID == "" {
-		// No identity to dedupe on: count it, since dropping it would
-		// under-report. Records like this predate the id fields.
-		key = ""
-	} else {
-		if seenCalls[key] {
-			return
-		}
-		seenCalls[key] = true
-	}
 
 	model := r.Message.Model
 	if model == "" {
-		model = a.Model
+		model = st.model
 	}
-	bucket := perModel[model]
-	if bucket == nil {
-		bucket = &usageField{}
-		perModel[model] = bucket
+
+	cwTotal := u.cacheWriteTotal()
+	cw1h := u.cacheWrite1h()
+
+	// Dedupe streamed content blocks sharing (message.id, requestId), keeping
+	// the max/latest token counts rather than the first block so streaming
+	// output_tokens updates are never undercounted.
+	key := r.Message.ID + "\x00" + r.RequestID
+	if r.Message.ID != "" || r.RequestID != "" {
+		if prev, seen := st.seenCalls[key]; seen {
+			next := recordedCall{
+				model:        prev.model,
+				input:        max64(prev.input, u.InputTokens),
+				output:       max64(prev.output, u.OutputTokens),
+				cacheRead:    max64(prev.cacheRead, u.CacheReadTokens),
+				cacheWrite:   max64(prev.cacheWrite, cwTotal),
+				cacheWrite1h: max64(prev.cacheWrite1h, cw1h),
+			}
+			b := getBucket(st.perModel, prev.model)
+			b.Input += next.input - prev.input
+			b.Output += next.output - prev.output
+			b.CacheRead += next.cacheRead - prev.cacheRead
+			b.CacheWrite += next.cacheWrite - prev.cacheWrite
+			b.CacheWrite1h += next.cacheWrite1h - prev.cacheWrite1h
+			st.seenCalls[key] = next
+			copied := &usageField{
+				InputTokens:         next.input,
+				OutputTokens:        next.output,
+				CacheReadTokens:     next.cacheRead,
+				CacheCreationTokens: next.cacheWrite,
+			}
+			st.lastCall = copied
+			return
+		}
+		st.seenCalls[key] = recordedCall{
+			model:        model,
+			input:        u.InputTokens,
+			output:       u.OutputTokens,
+			cacheRead:    u.CacheReadTokens,
+			cacheWrite:   cwTotal,
+			cacheWrite1h: cw1h,
+		}
 	}
-	bucket.InputTokens += u.InputTokens
-	bucket.OutputTokens += u.OutputTokens
-	bucket.CacheReadTokens += u.CacheReadTokens
-	bucket.CacheCreationTokens += u.CacheCreationTokens
+
+	b := getBucket(st.perModel, model)
+	b.Input += u.InputTokens
+	b.Output += u.OutputTokens
+	b.CacheRead += u.CacheReadTokens
+	b.CacheWrite += cwTotal
+	b.CacheWrite1h += cw1h
 
 	copied := *u
-	*lastCall = &copied
-	*calls++
+	copied.CacheCreationTokens = cwTotal
+	st.lastCall = &copied
+	st.calls++
 }
 
-// pricePerModel totals a session's cost from per-model usage.
-//
-// If any model that actually consumed tokens has no rates, the total cannot be
-// stated, so the whole session reports unknown rather than a figure that is
-// silently missing a component.
-func pricePerModel(perModel map[string]*usageField, now time.Time) (float64, agent.CostSource) {
+func summarizeToolCall(name string, rawInput json.RawMessage) string {
+	lower := strings.ToLower(name)
+	if strings.Contains(lower, "askuser") || strings.Contains(lower, "ask_user") || strings.Contains(lower, "approval") {
+		return "waiting for user input (" + name + ")"
+	}
+	if len(rawInput) == 0 {
+		return name
+	}
+	var fields map[string]any
+	if json.Unmarshal(rawInput, &fields) != nil {
+		return name
+	}
+	for _, k := range []string{"command", "file_path", "path", "pattern", "query", "url"} {
+		if v, ok := fields[k].(string); ok && v != "" {
+			return name + ": " + jsonl.FirstLine(v)
+		}
+	}
+	return name
+}
+
+func getBucket(m map[string]*usageBucket, model string) *usageBucket {
+	b := m[model]
+	if b == nil {
+		b = &usageBucket{}
+		m[model] = b
+	}
+	return b
+}
+
+func cloneBuckets(src map[string]*usageBucket) map[string]*usageBucket {
+	out := make(map[string]*usageBucket, len(src))
+	for k, v := range src {
+		cp := *v
+		out[k] = &cp
+	}
+	return out
+}
+
+func mergeBuckets(dst, src map[string]*usageBucket) {
+	for k, v := range src {
+		b := getBucket(dst, k)
+		b.Input += v.Input
+		b.Output += v.Output
+		b.CacheRead += v.CacheRead
+		b.CacheWrite += v.CacheWrite
+		b.CacheWrite1h += v.CacheWrite1h
+	}
+}
+
+func max64(a, b int64) int64 {
+	if b > a {
+		return b
+	}
+	return a
+}
+
+func pricePerModel(cat *pricing.Catalog, perModel map[string]*usageBucket, now time.Time) (float64, agent.CostSource) {
 	var total float64
 	priced := false
 	for model, u := range perModel {
 		usage := pricing.Usage{
-			Input:      u.InputTokens,
-			Output:     u.OutputTokens,
-			CacheRead:  u.CacheReadTokens,
-			CacheWrite: u.CacheCreationTokens,
+			Input:        u.Input,
+			Output:       u.Output,
+			CacheRead:    u.CacheRead,
+			CacheWrite:   u.CacheWrite,
+			CacheWrite1h: u.CacheWrite1h,
 		}
 		if usage == (pricing.Usage{}) {
-			continue // a model that burned nothing needs no rates
+			continue
 		}
-		cost, known := pricing.Estimate(model, usage, now)
+		cost, known := cat.Estimate(model, usage, now)
 		if !known {
 			return 0, agent.CostUnknown
 		}
@@ -414,7 +796,6 @@ func pricePerModel(perModel map[string]*usageField, now time.Time) (float64, age
 	return total, agent.CostEstimated
 }
 
-// decodeRecord parses one transcript line, reporting whether it was usable.
 func decodeRecord(line []byte) (record, bool) {
 	var r record
 	if err := json.Unmarshal(line, &r); err != nil {
@@ -423,13 +804,6 @@ func decodeRecord(line []byte) (record, bool) {
 	return r, true
 }
 
-// mapOrigin translates Claude Code's entrypoint and origin fields onto the
-// interactive/autonomous distinction that STUCK detection depends on.
-//
-// "cli" means a human is driving the session from a terminal, so a long idle
-// is someone stepping away rather than a wedged agent. "sdk-cli" is a
-// programmatic run with nobody watching, which is exactly the case worth
-// flagging.
 func mapOrigin(entrypoint string, origin *originField) string {
 	if origin != nil && origin.Kind == "human" {
 		return "interactive"
@@ -444,13 +818,12 @@ func mapOrigin(entrypoint string, origin *originField) string {
 	}
 }
 
-// projectLabel turns Claude Code's path-slug directory name into something
-// readable: "-Users-sean-sites-sloppy-toppy" becomes "sloppy-toppy".
 func projectLabel(dir string) string {
 	base := filepath.Base(dir)
+	if base == "subagents" {
+		base = filepath.Base(filepath.Dir(filepath.Dir(dir)))
+	}
 	if i := strings.LastIndex(base, "-"); i >= 0 && i+1 < len(base) {
-		// The slug flattens path separators to dashes, so the trailing
-		// segment is usually the project directory name.
 		trimmed := strings.TrimLeft(base, "-")
 		parts := strings.Split(trimmed, "-")
 		if len(parts) > 0 {
@@ -458,15 +831,4 @@ func projectLabel(dir string) string {
 		}
 	}
 	return base
-}
-
-func parseTime(s string) time.Time {
-	if s == "" {
-		return time.Time{}
-	}
-	t, err := time.Parse(time.RFC3339Nano, s)
-	if err != nil {
-		return time.Time{}
-	}
-	return t
 }
