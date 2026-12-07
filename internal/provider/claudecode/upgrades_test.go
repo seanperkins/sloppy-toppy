@@ -198,3 +198,19 @@ func TestExpiredStatuslineQuotaIsDropped(t *testing.T) {
 		t.Fatalf("expired quota returned %+v, want nil", q)
 	}
 }
+
+func TestSkipsLocalCommandMetaUsageProbeTranscripts(t *testing.T) {
+	now := time.Date(2026, time.December, 7, 15, 30, 0, 0, time.UTC)
+	lines := []string{
+		`{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-07T15:18:15.941Z","sessionId":"s-usage","content":"/usage"}`,
+		`{"type":"user","isMeta":true,"rowSource":"harness","entrypoint":"sdk-cli","cwd":"/private/var/folders/x/T","sessionId":"s-usage","timestamp":"2026-12-07T15:18:16.324Z","message":{"role":"user","content":"<local-command-caveat>The command below was run directly in Claude Code, not sent to you as a request.</local-command-caveat>"}}`,
+	}
+	base := writeTranscript(t, "-private-var-folders-x-T", lines, now)
+	agents, err := New(base).Poll(context.Background(), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(agents) != 0 {
+		t.Fatalf("got %d agents for local /usage meta probe, want 0 (got title=%q)", len(agents), agents[0].Title)
+	}
+}

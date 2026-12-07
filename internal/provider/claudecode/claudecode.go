@@ -164,6 +164,8 @@ type record struct {
 	AITitle     string        `json:"aiTitle"`
 	LastPrompt  string        `json:"lastPrompt"`
 	IsSidechain bool          `json:"isSidechain"`
+	IsMeta      bool          `json:"isMeta"`
+	RowSource   string        `json:"rowSource"`
 	AgentID     string        `json:"agentId"`
 	Origin      *originField  `json:"origin"`
 	Message     *messageField `json:"message"`
@@ -665,9 +667,9 @@ func applyRecord(st *fileSessionState, r record) {
 				}
 			}
 		}
-	} else if st.title == "" && r.Type == "user" && len(r.Message.Content) > 0 && r.Message.Content[0] == '"' {
+	} else if st.title == "" && r.Type == "user" && !r.IsMeta && r.RowSource != "harness" && len(r.Message.Content) > 0 && r.Message.Content[0] == '"' {
 		var prompt string
-		if json.Unmarshal(r.Message.Content, &prompt) == nil && prompt != "" {
+		if json.Unmarshal(r.Message.Content, &prompt) == nil && prompt != "" && !isHarnessUserText(prompt) {
 			st.title = jsonl.FirstLine(prompt)
 		}
 	}
@@ -753,6 +755,16 @@ func classifyToolAction(name string) string {
 		return "waiting for user input (" + name + ")"
 	}
 	return name
+}
+
+func isHarnessUserText(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	for _, prefix := range []string{"<local-command-caveat>", "<command-name>", "<local-command-stdout>", "<system-reminder>"} {
+		if strings.HasPrefix(trimmed, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func getBucket(m map[string]*usageBucket, model string) *usageBucket {
