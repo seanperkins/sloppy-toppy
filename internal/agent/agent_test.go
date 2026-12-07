@@ -71,21 +71,52 @@ func TestKeyIsUniqueAcrossProviders(t *testing.T) {
 
 func TestSortOrdersByStateThenMetric(t *testing.T) {
 	agents := []*Agent{
-		{SessionID: "idle", State: StateIdle, CostRate: 100},
-		{SessionID: "active-cheap", State: StateActive, CostRate: 1},
-		{SessionID: "active-pricey", State: StateActive, CostRate: 50},
-		{SessionID: "done", State: StateDone, CostRate: 999},
+		{SessionID: "idle", State: StateIdle, CostRate: 100, CostSource: CostEstimated},
+		{SessionID: "active-cheap", State: StateActive, CostRate: 1, CostSource: CostEstimated},
+		{SessionID: "active-pricey", State: StateActive, CostRate: 50, CostSource: CostEstimated},
+		{SessionID: "done", State: StateDone, CostRate: 999, CostSource: CostEstimated},
 	}
-	Sort(agents, SortCost)
+	Sort(agents, SortState)
 
-	// State rank is always primary, so an expensive IDLE never outranks a
-	// cheap ACTIVE.
+	// Under SortState, state rank is primary so an expensive IDLE never outranks a cheap ACTIVE.
 	want := []string{"active-pricey", "active-cheap", "idle", "done"}
 	for i, id := range want {
 		if agents[i].SessionID != id {
 			t.Fatalf("position %d = %q, want %q (full order: %v)",
 				i, agents[i].SessionID, id, ids(agents))
 		}
+	}
+}
+
+func TestSortByCostIsDistinctFromSortState(t *testing.T) {
+	agents := []*Agent{
+		{SessionID: "active-cheap", State: StateActive, CostRate: 1, CostSource: CostEstimated},
+		{SessionID: "stuck-pricey", State: StateStuck, CostRate: 80, CostSource: CostEstimated},
+		{SessionID: "active-unknown", State: StateActive, CostRate: 0, CostSource: CostUnknown},
+	}
+	Sort(agents, SortCost)
+
+	want := []string{"stuck-pricey", "active-cheap", "active-unknown"}
+	for i, id := range want {
+		if agents[i].SessionID != id {
+			t.Fatalf("SortCost position %d = %q, want %q (full order: %v)",
+				i, agents[i].SessionID, id, ids(agents))
+		}
+	}
+}
+
+func TestSortByTotalCostAndUptime(t *testing.T) {
+	agents := []*Agent{
+		{SessionID: "newer-cheap", State: StateActive, CostUSD: 1.0, CostSource: CostEstimated, StartedAt: time.Unix(2000, 0)},
+		{SessionID: "older-pricey", State: StateIdle, CostUSD: 15.0, CostSource: CostEstimated, StartedAt: time.Unix(1000, 0)},
+	}
+	Sort(agents, SortTotalCost)
+	if agents[0].SessionID != "older-pricey" {
+		t.Fatalf("SortTotalCost put %q first, want older-pricey", agents[0].SessionID)
+	}
+	Sort(agents, SortUptime)
+	if agents[0].SessionID != "older-pricey" {
+		t.Fatalf("SortUptime put %q first, want older-pricey", agents[0].SessionID)
 	}
 }
 
@@ -120,12 +151,12 @@ func TestUnknownStateSortsLastNotPanics(t *testing.T) {
 }
 
 func TestValidSortMode(t *testing.T) {
-	for _, ok := range []string{"state", "cost", "tokens", "ctx"} {
+	for _, ok := range []string{"state", "cost", "total_cost", "tokens", "ctx", "uptime"} {
 		if !ValidSortMode(ok) {
 			t.Fatalf("%q rejected", ok)
 		}
 	}
-	for _, bad := range []string{"", "COST", "uptime"} {
+	for _, bad := range []string{"", "COST", "unknown"} {
 		if ValidSortMode(bad) {
 			t.Fatalf("%q accepted", bad)
 		}
@@ -175,14 +206,43 @@ func TestFmtUSDKeepsSubCentCostsLegible(t *testing.T) {
 	}
 }
 
-func TestTruncateIsRuneSafe(t *testing.T) {
-	// Multi-byte titles must not be cut mid-character.
+func TestTruncateIsRuneAndCellWidthSafe(t *testing.T) {
+	// CJK characters are 2 display cells wide; Truncate must never exceed n cells
+	// or split a multi-byte rune.
 	got := Truncate("日本語のタイトルです", 5)
-	if len([]rune(got)) != 5 {
-		t.Fatalf("Truncate produced %d runes, want 5: %q", len([]rune(got)), got)
+	if got != "日本…" {
+		t.Fatalf("Truncate CJK = %q, want %q", got, "日本…")
 	}
 	if got := Truncate("short", 20); got != "short" {
 		t.Fatalf("short string was altered: %q", got)
+	}
+}
+
+func TestBurnTokensIncludesCacheWrite(t *testing.T) {
+	a := &Agent{InputTokens: 100, OutputTokens: 50, ReasoningTokens: 20, CacheWriteTokens: 500, CacheReadTokens: 10000}
+	if got := a.BurnTokens(); got != 670 {
+		t.Fatalf("BurnTokens = %d, want 670 (in+out+reasoning+cache_write, excluding cache_read)", got)
+	}
+}
+
+func TestCacheHitPct(t *testing.T) {
+	a := &Agent{InputTokens: 100, CacheWriteTokens: 100, CacheReadTokens: 800}
+	pct, ok := a.CacheHitPct()
+	if !ok || pct != 80.0 {
+		t.Fatalf("CacheHitPct = (%v, %v), want (80, true)", pct, ok)
+	}
+	if _, ok := (&Agent{}).CacheHitPct(); ok {
+		t.Fatal("empty agent reported known CacheHitPct")
+	}
+}
+
+func TestSanitizeStrips8BitC1Sequences(t *testing.T) {
+	// 8-bit C1 CSI (U+009B) and OSC (U+009D) must consume their full payload,
+	// not leave "[2K" or "52;c;..." behind.
+	in := "\u009b2KSPOOF\u009d52;c;cHduZWQ=\x07END"
+	got := Sanitize(in)
+	if got != "SPOOFEND" {
+		t.Fatalf("Sanitize 8-bit C1 = %q, want %q", got, "SPOOFEND")
 	}
 }
 

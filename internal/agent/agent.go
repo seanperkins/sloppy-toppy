@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/mattn/go-runewidth"
 )
 
 // State is the lifecycle bucket an agent is shown in.
@@ -41,11 +43,6 @@ func (s State) Rank() int {
 // InteractiveOrigins are session origins that legitimately sit idle for a
 // long time: a human-facing chat thread stays open indefinitely, so a long
 // idle there means an abandoned conversation, not a wedged worker.
-//
-// This is matched against Agent.Origin (the session's own source, e.g. the
-// Hermes `sessions.source` column) and deliberately NOT against the
-// provider or instance name. A profile may be *named* "slack" while running
-// cron jobs, and a "default" profile may serve interactive chats.
 var InteractiveOrigins = map[string]bool{
 	"slack":       true,
 	"telegram":    true,
@@ -77,28 +74,30 @@ const (
 // Known reports whether a cost figure is meaningful at all.
 func (c CostSource) Known() bool { return c != CostUnknown }
 
+// QuotaWindow describes one rolling subscription rate-limit window (e.g. 5h or 7d).
+type QuotaWindow struct {
+	Label       string    `json:"label,omitempty"`
+	UsedPercent float64   `json:"used_percent"`
+	ResetsAt    time.Time `json:"resets_at,omitempty"`
+	WindowSecs  int64     `json:"window_secs,omitempty"`
+	Source      string    `json:"source,omitempty"` // "official" | "estimated"
+}
+
+// Quota holds rolling subscription caps associated with a session or provider.
+type Quota struct {
+	Primary   *QuotaWindow `json:"primary,omitempty"`
+	Secondary *QuotaWindow `json:"secondary,omitempty"`
+}
+
 // Agent is one agent session as seen by sloppy-toppy.
-//
-// Token counters are cumulative totals for the session. Adapters are
-// responsible for normalising to that shape: Hermes and Codex store
-// cumulative counters directly, while Claude Code records per-API-call
-// usage that the adapter must sum.
-//
-// CtxUsed, CtxWindow and CostUSD are supplied by the adapter rather than
-// derived here, because providers differ in how well they can answer:
-// Codex self-reports its context window, Claude Code exposes the true
-// current context fill via the last call's cache-read prefix, and Hermes
-// can only offer a lower bound. Baking one provider's approximation into
-// this struct is what made the model Hermes-specific before.
 type Agent struct {
 	// Identity.
-	Provider  string // adapter name: "hermes", "claude", "codex"
+	Provider  string // adapter name: "hermes", "claude", "codex", "opencode", "gemini"
 	Instance  string // profile / project / workspace within that provider
 	SessionID string
 
 	// Origin is the session's own source as recorded by the provider —
 	// "cli", "cron", "telegram", "slack". Drives STUCK classification.
-	// Empty means the provider does not distinguish origins.
 	Origin string
 
 	Title string
@@ -115,21 +114,17 @@ type Agent struct {
 	OutputTokens     int64
 	CacheReadTokens  int64
 	CacheWriteTokens int64
-	ReasoningTokens  int64
+	// CacheWrite1hTokens is the subset of CacheWriteTokens billed at the 1h
+	// extended TTL tier (2x input instead of 1.25x for 5m writes).
+	CacheWrite1hTokens int64
+	ReasoningTokens    int64
 
-	// Adapter-supplied. CtxUsed is the best estimate of tokens currently
-	// occupying the window; CtxAccurate marks whether that is a real
-	// measurement or a lower bound, so the UI can flag it honestly.
+	// Adapter-supplied context fill.
 	CtxUsed     int64
 	CtxWindow   int64
 	CtxAccurate bool
 
-	// CostUSD is the session cost, meaningful only when CostSource is not
-	// CostUnknown. Providers differ: Hermes reports a dollar figure, while
-	// Claude Code and Codex record only token counts, so their cost must be
-	// derived from a pricing table — and cannot be derived at all for a
-	// model we have no rates for. Tracking the provenance keeps a derived
-	// or missing cost from being presented as an authoritative zero.
+	// Session cost and provenance.
 	CostUSD    float64
 	CostSource CostSource
 
@@ -141,16 +136,21 @@ type Agent struct {
 	ToolCallCount  int64
 	OwnerPID       int
 
+	// Subagent linkage (e.g. Claude Code sidechain transcripts).
+	SubagentCount   int
+	ParentSessionID string
+	IsSubagent      bool
+
+	// Optional rolling quota metadata reported alongside this session.
+	Quota *Quota
+
 	// Incomplete means part of this session's source could not be read, so
-	// the token and cost figures are a floor rather than a total. A silently
-	// truncated read is worse than no reading at all in a spend monitor: it
-	// looks authoritative while under-reporting exactly the runaway usage the
-	// tool exists to catch.
+	// the token and cost figures are a floor rather than a total.
 	Incomplete bool
 
 	// Computed by the monitor.
-	TokRate     float64 // tokens/sec, EMA of poll diffs
-	CostRate    float64 // $/hour, EMA of poll diffs
+	TokRate     float64 // tokens/sec
+	CostRate    float64 // $/hour
 	State       State
 	IdleSeconds float64
 }
@@ -168,11 +168,28 @@ func (a *Agent) Label() string {
 	return a.Provider + ":" + a.Instance
 }
 
-// BurnTokens are the tokens that cost real money at full rate: input,
-// output and reasoning. Cache reads are billed at a steep discount and are
-// surfaced separately.
+// BurnTokens are the tokens that cost full rate or a write premium: input,
+// output, reasoning, and cache writes. Cache reads are billed at a steep
+// discount and are surfaced separately via CacheHitPct.
 func (a *Agent) BurnTokens() int64 {
-	return a.InputTokens + a.OutputTokens + a.ReasoningTokens
+	return a.InputTokens + a.OutputTokens + a.ReasoningTokens + a.CacheWriteTokens
+}
+
+// CacheHitPct returns the prefix-cache hit percentage:
+// cache_read / (input + cache_read + cache_write), and whether a denominator exists.
+func (a *Agent) CacheHitPct() (float64, bool) {
+	denom := a.InputTokens + a.CacheReadTokens + a.CacheWriteTokens
+	if denom <= 0 {
+		return 0, false
+	}
+	pct := 100 * float64(a.CacheReadTokens) / float64(denom)
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	return pct, true
 }
 
 // CtxPct is how full the context window is, clamped to [0, 100].
@@ -226,18 +243,20 @@ func (a *Agent) ShortModel() string {
 // sorting
 // ---------------------------------------------------------------------------
 
-// SortMode selects the secondary sort column; state is always primary.
+// SortMode selects how rows are ordered.
 type SortMode string
 
 const (
-	SortState  SortMode = "state"
-	SortCost   SortMode = "cost"
-	SortTokens SortMode = "tokens"
-	SortCtx    SortMode = "ctx"
+	SortState     SortMode = "state"
+	SortCost      SortMode = "cost"
+	SortTotalCost SortMode = "total_cost"
+	SortTokens    SortMode = "tokens"
+	SortCtx       SortMode = "ctx"
+	SortUptime    SortMode = "uptime"
 )
 
 // SortModes is the cycle order used by the TUI's sort key.
-var SortModes = []SortMode{SortState, SortCost, SortTokens, SortCtx}
+var SortModes = []SortMode{SortState, SortCost, SortTotalCost, SortTokens, SortCtx, SortUptime}
 
 // ValidSortMode reports whether s names a known sort mode.
 func ValidSortMode(s string) bool {
@@ -249,27 +268,70 @@ func ValidSortMode(s string) bool {
 	return false
 }
 
-// Sort orders agents in place: state rank first, then the chosen metric
-// descending, with a stable tiebreak on key so rows do not jitter between
-// refreshes when two agents tie.
+// Sort orders agents in place with a deterministic tiebreak on Key so rows do
+// not jitter between refreshes.
+//
+// Under SortState (default), lifecycle state rank is primary. Under metric
+// modes (SortCost, SortTotalCost, SortTokens, SortCtx, SortUptime), that metric
+// is primary so an expensive or full-context IDLE/STUCK session surfaces immediately.
 func Sort(agents []*Agent, mode SortMode) {
 	sort.SliceStable(agents, func(i, j int) bool {
 		a, b := agents[i], agents[j]
-		if ra, rb := a.State.Rank(), b.State.Rank(); ra != rb {
-			return ra < rb
-		}
 		switch mode {
+		case SortCost:
+			if a.CostRate != b.CostRate {
+				return a.CostRate > b.CostRate
+			}
+			if ak, bk := a.CostSource.Known(), b.CostSource.Known(); ak != bk {
+				return ak
+			}
+			if ra, rb := a.State.Rank(), b.State.Rank(); ra != rb {
+				return ra < rb
+			}
+		case SortTotalCost:
+			if a.CostUSD != b.CostUSD {
+				return a.CostUSD > b.CostUSD
+			}
+			if ak, bk := a.CostSource.Known(), b.CostSource.Known(); ak != bk {
+				return ak
+			}
+			if ra, rb := a.State.Rank(), b.State.Rank(); ra != rb {
+				return ra < rb
+			}
 		case SortTokens:
 			if a.TokRate != b.TokRate {
 				return a.TokRate > b.TokRate
 			}
-		case SortCtx:
-			if a.CtxPct() != b.CtxPct() {
-				return a.CtxPct() > b.CtxPct()
+			if ra, rb := a.State.Rank(), b.State.Rank(); ra != rb {
+				return ra < rb
 			}
-		default: // SortState and SortCost both fall back to cost rate
+		case SortCtx:
+			if ca, cb := a.CtxPct(), b.CtxPct(); ca != cb {
+				return ca > cb
+			}
+			if ra, rb := a.State.Rank(), b.State.Rank(); ra != rb {
+				return ra < rb
+			}
+		case SortUptime:
+			az, bz := a.StartedAt.IsZero(), b.StartedAt.IsZero()
+			if az != bz {
+				return !az
+			}
+			if !a.StartedAt.Equal(b.StartedAt) {
+				return a.StartedAt.Before(b.StartedAt)
+			}
+			if ra, rb := a.State.Rank(), b.State.Rank(); ra != rb {
+				return ra < rb
+			}
+		default: // SortState: state rank first, then cost rate, then tok rate
+			if ra, rb := a.State.Rank(), b.State.Rank(); ra != rb {
+				return ra < rb
+			}
 			if a.CostRate != b.CostRate {
 				return a.CostRate > b.CostRate
+			}
+			if a.TokRate != b.TokRate {
+				return a.TokRate > b.TokRate
 			}
 		}
 		if a.CostRate != b.CostRate {
@@ -282,6 +344,27 @@ func Sort(agents []*Agent, mode SortMode) {
 // ---------------------------------------------------------------------------
 // formatting helpers, shared by the batch renderer and the TUI
 // ---------------------------------------------------------------------------
+
+// CtxCell renders context fill, marking a lower-bound estimate with a
+// leading ~ so an approximation is never mistaken for a measurement.
+func CtxCell(a *Agent) string {
+	if a.CtxWindow <= 0 {
+		return "—"
+	}
+	s := fmt.Sprintf("%.1f%%", a.CtxPct())
+	if !a.CtxAccurate {
+		s = "~" + s
+	}
+	return s
+}
+
+// CostCell renders a cost rate, distinguishing "no cost known" from "$0.00".
+func CostCell(a *Agent) string {
+	if !a.CostSource.Known() {
+		return "?"
+	}
+	return FmtCostRate(a.CostRate)
+}
 
 // FmtUptime renders a duration in top's compact style: 45s, 12m30, 3h05, 2d04h.
 func FmtUptime(d time.Duration) string {
@@ -314,10 +397,7 @@ func FmtTokens(n int64) string {
 }
 
 // FmtUSD renders a dollar amount, keeping sub-cent costs legible.
-//
-// Negatives are rendered, not clamped: an overdrawn OpenRouter balance is a
-// real value, and showing "-12.00" as "0.00" would hide exactly the state a
-// spend monitor exists to surface.
+// Negatives are rendered, not clamped.
 func FmtUSD(x float64) string {
 	if x < 0 {
 		return "-" + FmtUSD(-x)
@@ -347,22 +427,13 @@ func FmtCostRate(usdPerHour float64) string {
 	return fmt.Sprintf("%.2f", usdPerHour)
 }
 
-// Sanitize strips terminal control sequences from a provider-supplied string.
-//
-// Every displayed field here originates in a file written by another program:
-// a session title is a user prompt, an action description is a runtime's own
-// text. Rendering those to a terminal verbatim lets whoever influenced them
-// drive the terminal — CSI can erase and repaint a row (showing STUCK as
-// ACTIVE, or a $40/hr burn as $0.02), and OSC 52 writes the system clipboard.
-//
-// This runs at the render boundary rather than in each adapter, so a new
-// adapter cannot forget it. JSON output does not need it: encoding/json
-// escapes C0 control bytes already.
+// Sanitize strips terminal control sequences (7-bit ESC and 8-bit C1) from a
+// provider-supplied string so untrusted prompts/metadata cannot manipulate the
+// terminal or clipboard (OSC 52).
 func Sanitize(s string) string {
 	if s == "" {
 		return s
 	}
-	// Fast path: the overwhelming majority of strings are already clean.
 	if strings.IndexFunc(s, isControl) < 0 {
 		return s
 	}
@@ -372,15 +443,19 @@ func Sanitize(s string) string {
 	runes := []rune(s)
 	for i := 0; i < len(runes); i++ {
 		r := runes[i]
-		// Drop an entire escape sequence, not just the ESC byte — leaving the
-		// parameter bytes behind would spray "[2K" into the table.
 		if r == 0x1b {
 			i = skipEscapeSequence(runes, i)
 			continue
 		}
+		if r == 0x9b { // 8-bit C1 CSI
+			i = skipCSIParams(runes, i+1)
+			continue
+		}
+		if r == 0x9d || r == 0x90 || r == 0x98 || r == 0x9e || r == 0x9f { // 8-bit C1 OSC/DCS/SOS/PM/APC
+			i = skipStringTerminated(runes, i+1)
+			continue
+		}
 		if isControl(r) {
-			// Whitespace controls become a space so words do not run together;
-			// everything else is dropped outright.
 			if r == '\t' || r == '\n' || r == '\r' {
 				b.WriteByte(' ')
 			}
@@ -396,62 +471,72 @@ func isControl(r rune) bool {
 	return r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f)
 }
 
+func skipCSIParams(r []rune, j int) int {
+	for j < len(r) && r[j] >= 0x20 && r[j] <= 0x3f {
+		j++
+	}
+	for j < len(r) && r[j] >= 0x20 && r[j] <= 0x2f {
+		j++
+	}
+	if j < len(r) {
+		j++ // final byte
+	}
+	return j - 1
+}
+
+func skipStringTerminated(r []rune, j int) int {
+	for j < len(r) {
+		if r[j] == 0x07 || r[j] == 0x9c { // BEL or 8-bit ST
+			return j
+		}
+		if r[j] == 0x1b && j+1 < len(r) && r[j+1] == '\\' { // 7-bit ST
+			return j + 1
+		}
+		j++
+	}
+	return len(r) - 1
+}
+
 // skipEscapeSequence returns the index of the last rune of the escape
 // sequence starting at i, so the caller's loop increment lands past it.
 func skipEscapeSequence(r []rune, i int) int {
-	// i points at ESC. Nothing follows it: consume just the ESC.
 	if i+1 >= len(r) {
 		return i
 	}
 	switch r[i+1] {
-	case '[': // CSI: parameters/intermediates, then a final byte in @..~
-		j := i + 2
-		for j < len(r) && r[j] >= 0x20 && r[j] <= 0x3f {
-			j++
-		}
-		for j < len(r) && r[j] >= 0x20 && r[j] <= 0x2f {
-			j++
-		}
-		if j < len(r) {
-			j++ // the final byte
-		}
-		return j - 1
-	case ']', 'P', 'X', '^', '_': // OSC/DCS/SOS/PM/APC: run to ST or BEL
-		j := i + 2
-		for j < len(r) {
-			if r[j] == 0x07 { // BEL terminator
-				return j
-			}
-			if r[j] == 0x1b && j+1 < len(r) && r[j+1] == '\\' { // ESC \ (ST)
-				return j + 1
-			}
-			j++
-		}
-		return len(r) - 1 // unterminated: swallow the rest
+	case '[':
+		return skipCSIParams(r, i+2)
+	case ']', 'P', 'X', '^', '_':
+		return skipStringTerminated(r, i+2)
 	default:
-		// Two-byte escape (e.g. ESC c full reset).
 		return i + 1
 	}
 }
 
-// Truncate shortens s to at most n display characters, appending an ellipsis
-// when it had to cut. Operates on runes so multi-byte titles are not split.
-//
-// It also sanitizes: truncation is the last thing every renderer does to a
-// provider string, which makes it the one chokepoint neither UI can bypass.
-// Sanitizing before measuring also keeps the width calculation honest — an
-// escape sequence occupies runes but no columns.
+// Truncate shortens s to at most n terminal display cells, appending an ellipsis
+// when cut. It sanitizes first and measures cell widths via go-runewidth so
+// CJK/emoji characters never overflow columns or break multi-byte UTF-8.
 func Truncate(s string, n int) string {
 	if n <= 0 {
 		return ""
 	}
 	s = Sanitize(s)
-	r := []rune(s)
-	if len(r) <= n {
+	if runewidth.StringWidth(s) <= n {
 		return s
 	}
 	if n == 1 {
 		return "…"
 	}
-	return string(r[:n-1]) + "…"
+	return runewidth.Truncate(s, n, "…")
+}
+
+// PadRight pads s with trailing spaces to exactly n display cells (or truncates
+// if wider than n). Safe for CJK/emoji widths.
+func PadRight(s string, n int) string {
+	s = Truncate(s, n)
+	w := runewidth.StringWidth(s)
+	if w >= n {
+		return s
+	}
+	return s + strings.Repeat(" ", n-w)
 }
